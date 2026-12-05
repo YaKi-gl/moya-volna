@@ -5,25 +5,54 @@ const waveTrackKey = (track) => {
   return clean(track.artists?.[0]?.name) + "|" + clean(track.name);
 };
 
-async function buildWave(previous = []) {
+async function latestWaveLikes() {
+  const library = Spicetify.Platform?.LibraryAPI;
+  if (library?.getTracks) {
+    try {
+      const result = await library.getTracks({ offset: 0, limit: 100, sort: { field: "ADDED_AT", order: "DESC" } });
+      if (Array.isArray(result?.items)) return result.items.slice(0, 100).map((track) => ({
+        ...track,
+        artists: (track.artists || []).map((artist) => ({ ...artist, id: artist.id || artist.uri?.split(":")[2] }))
+      }));
+    } catch {
+      // Older client versions can use the paginated Spotify API instead.
+    }
+  }
+
+  const first = await waveApi("me/tracks?limit=50&offset=0");
+  if (!Array.isArray(first?.items)) throw new Error("Spotify не вернул любимые треки.");
+  let entries = first.items.slice(0, 50);
+  if (first.next || first.total > 50) {
+    const second = await waveApi("me/tracks?limit=50&offset=50");
+    entries = entries.concat(second.items.slice(0, 50));
+  }
+  return entries.map((entry) => entry.track);
+}
+
+async function buildWave(previous = [], mode = "personal") {
   const feedback = globalThis.moyaVolnaLearning?.profile();
   const affinity = (id) => feedback?.artists.get(id) || 0;
   const artistBias = (id) => Math.tanh(affinity(id) / 2);
-  const sources = await Promise.allSettled([
-    waveApi("me/player/recently-played?limit=50"),
-    waveApi("me/tracks?limit=50"),
-    waveApi("me/top/tracks?time_range=short_term&limit=30"),
-    waveApi("me/top/artists?time_range=short_term&limit=20")
+  const likedOnly = mode === "liked";
+  const [recent, liked, top, topArtists] = await Promise.allSettled([
+    likedOnly ? null : waveApi("me/player/recently-played?limit=50"),
+    latestWaveLikes(),
+    likedOnly ? null : waveApi("me/top/tracks?time_range=short_term&limit=30"),
+    likedOnly ? null : waveApi("me/top/artists?time_range=short_term&limit=20")
   ]);
-  if (sources.every((source) => source.status === "rejected")) {
+  if (likedOnly && !liked.value?.some(waveTrack)) {
+    throw new Error(liked.status === "rejected"
+      ? "Spotify не дал доступ к любимым трекам. Попробуй ещё раз."
+      : "Для этой волны добавь хотя бы один трек в «Любимые треки».");
+  }
+  if ([recent, liked, top, topArtists].every((source) => source.status === "rejected")) {
     throw new Error("Spotify не дал доступ к истории и медиатеке. Попробуй обновить подборку позже.");
   }
 
-  const items = (index) => sources[index].value?.items || [];
   const signals = [
-    { tracks: items(0).map((entry) => entry.track), weight: 5 },
-    { tracks: items(1).map((entry) => entry.track), weight: 4 },
-    { tracks: items(2), weight: 3 }
+    { tracks: liked.value || [], weight: 5 },
+    { tracks: recent.value?.items?.map((entry) => entry.track) || [], weight: 5 },
+    { tracks: top.value?.items || [], weight: 3 }
   ];
   const artists = new Map();
   const genres = new Map();
@@ -40,7 +69,7 @@ async function buildWave(previous = []) {
       });
     });
   }
-  items(3).forEach((artist, rank) => {
+  (topArtists.value?.items || []).forEach((artist, rank) => {
     if (!artist.id || !artist.name) return;
     const score = 3 / (1 + rank / 6);
     artists.set(artist.id, { ...artist, score: (artists.get(artist.id)?.score || 0) + score });
@@ -101,6 +130,7 @@ async function buildWave(previous = []) {
   }
   if (!tracks.length) throw new Error("Не нашлось новых треков по текущей истории. Послушай других исполнителей и обнови подборку.");
   const sourceNames = ["история", "любимые треки", "топ-треки", "топ-исполнители"];
+  const sources = [recent, liked, top, topArtists];
   return { tracks, missing: sourceNames.filter((_, index) => sources[index].status === "rejected") };
 }
 
@@ -145,57 +175,79 @@ function waveArtworkColor(item) {
   });
 }
 
-function waveMotion(position, beats) {
-  if (!beats.length || position < beats[0].start * 1000) {
-    return { pulse: 0, drift: 0.5 + 0.5 * Math.sin(position / 1800) };
-  }
+function latestAt(entries, position) {
   let low = 0;
-  let high = beats.length;
-  while (low + 1 < high) {
+  let high = entries.length;
+  while (low < high) {
     const middle = Math.floor((low + high) / 2);
-    if (beats[middle].start * 1000 <= position) low = middle;
+    if (entries[middle].at <= position) low = middle + 1;
     else high = middle;
   }
-  const elapsed = position / 1000 - beats[low].start;
-  const duration = beats[low].duration || 0.5;
-  return { pulse: Math.max(0, 1 - elapsed / Math.min(0.35, duration)) ** 2,
-    drift: 0.5 + 0.5 * Math.sin(position / 2500) };
+  return entries[low - 1];
+}
+
+function beatGlow(beats, position) {
+  const beat = latestAt(beats, position);
+  if (!beat) return 0;
+  return Math.max(0, 1 - (position - beat.at) / beat.fade) ** 2;
+}
+
+async function waveLyrics(uri) {
+  const id = uri.split(":")[2];
+  const response = await Spicetify.CosmosAsync.get(
+    "https://spclient.wg.spotify.com/color-lyrics/v2/track/" + id +
+    "?format=json&vocalRemoval=false&market=from_token"
+  );
+  const lyrics = response?.lyrics;
+  if (lyrics?.syncType !== "LINE_SYNCED" || !Array.isArray(lyrics.lines)) return [];
+  return lyrics.lines
+    .filter((line) => line.startTimeMs != null && typeof line.words === "string")
+    .map((line) => ({ at: Number(line.startTimeMs), words: line.words.trim() }))
+    .filter(({ at }) => Number.isFinite(at) && at >= 0)
+    .sort((a, b) => a.at - b.at);
 }
 
 function useWaveVisual(header) {
   const { useEffect, useState } = Spicetify.React;
   const [color, setColor] = useState(null);
+  const [title, setTitle] = useState("");
+  const [lyric, setLyric] = useState("");
 
   useEffect(() => {
     const player = Spicetify.Player;
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
     let trackUri;
     let beats = [];
+    let lines = [];
     let request = 0;
     let frame = 0;
+    let lyricText = "";
 
-    function repaint() {
-      frame = 0;
-      const element = header.current;
-      if (!element || reduced.matches || !player.isPlaying()) return;
-      const position = player.getProgress();
-      if (Number.isFinite(position)) {
-        const { pulse, drift } = waveMotion(position, beats);
-        element.style.setProperty("--wave-pulse", pulse.toFixed(3));
-        element.style.setProperty("--wave-drift", drift.toFixed(3));
-      }
-      frame = requestAnimationFrame(repaint);
+    function showLyric(text) {
+      if (text === lyricText) return;
+      lyricText = text;
+      setLyric(text);
     }
 
-    function syncMotion() {
+    function syncLyric() {
+      if (!lines.length || player.data?.item?.uri !== trackUri) return;
+      const line = latestAt(lines, player.getProgress());
+      showLyric(line?.words || "♪");
+    }
+
+    function drawGlow() {
+      frame = 0;
+      const position = player.getProgress();
+      const intensity = Number.isFinite(position) ? beatGlow(beats, position) : 0;
+      header.current?.style.setProperty("--wave-pulse", intensity.toFixed(3));
+      frame = requestAnimationFrame(drawGlow);
+    }
+
+    function syncGlow() {
       cancelAnimationFrame(frame);
       frame = 0;
-      if (reduced.matches) {
-        header.current?.style.removeProperty("--wave-pulse");
-        header.current?.style.removeProperty("--wave-drift");
-      } else if (player.isPlaying()) {
-        repaint();
-      }
+      header.current?.style.removeProperty("--wave-pulse");
+      if (beats.length && !reduced.matches && player.isPlaying()) drawGlow();
     }
 
     function changeTrack(event) {
@@ -204,7 +256,11 @@ function useWaveVisual(header) {
       if (uri === trackUri) return;
       trackUri = uri;
       beats = [];
+      lines = [];
       const current = ++request;
+      syncGlow();
+      setTitle(uri ? item.name || item.metadata?.title || "Текущий трек" : "");
+      showLyric(waveTrack(item) ? "Загружаю текст…" : "");
       if (!uri) {
         setColor(null);
         return;
@@ -217,7 +273,7 @@ function useWaveVisual(header) {
           next = [palette?.VIBRANT, palette?.PROMINENT, palette?.DESATURATED]
             .find((value) => /^#[0-9a-f]{6}$/i.test(value));
         } catch {
-          // Some Spotify sessions cannot use the color service.
+          // Fall back to the cover image.
         }
         if (current !== request) return;
         next ||= await waveArtworkColor(item);
@@ -226,34 +282,44 @@ function useWaveVisual(header) {
         setColor(next || "hsl(" + hash % 360 + " 52% 56%)");
       })();
 
-      if (waveTrack(item) && !reduced.matches) {
-        void (async () => {
-          try {
-            const analysis = await Spicetify.getAudioData?.(uri);
-            if (current !== request) return;
-            beats = (analysis?.beats || []).filter((beat) => Number.isFinite(beat.start));
-          } catch {
-            // Use an animation tied to playback position if beat timing is unavailable.
-          }
-        })();
-      }
-      syncMotion();
+      if (!waveTrack(item)) return;
+      void waveLyrics(uri).catch(() => []).then((result) => {
+        if (current !== request) return;
+        lines = result;
+        if (lines.length) syncLyric();
+        else showLyric("Синхронный текст недоступен");
+      });
+
+      void (async () => {
+        try {
+          const analysis = await Spicetify.getAudioData?.(uri);
+          if (current !== request || !Array.isArray(analysis?.beats)) return;
+          beats = analysis.beats.filter(({ start }) => Number.isFinite(start) && start >= 0)
+            .map(({ start, duration }) => ({ at: start * 1000, fade: Math.min(210, Math.max(70, (duration || 0.5) * 700)) }))
+            .sort((a, b) => a.at - b.at);
+          syncGlow();
+        } catch {
+          // Keep the glow static when beat timestamps are unavailable.
+        }
+      })();
     }
 
     player.addEventListener("songchange", changeTrack);
-    player.addEventListener("onplaypause", syncMotion);
-    reduced.addEventListener("change", syncMotion);
+    player.addEventListener("onplaypause", syncGlow);
+    reduced.addEventListener("change", syncGlow);
+    const lyricTimer = setInterval(syncLyric, 100);
     changeTrack();
     return () => {
       request++;
+      clearInterval(lyricTimer);
       cancelAnimationFrame(frame);
       player.removeEventListener("songchange", changeTrack);
-      player.removeEventListener("onplaypause", syncMotion);
-      reduced.removeEventListener("change", syncMotion);
+      player.removeEventListener("onplaypause", syncGlow);
+      reduced.removeEventListener("change", syncGlow);
     };
   }, [header]);
 
-  return color;
+  return { color, title, lyric };
 }
 
 function WavePage() {
@@ -262,16 +328,20 @@ function WavePage() {
   const [loading, setLoading] = useState(true);
   const [playing, setPlaying] = useState(false);
   const [notice, setNotice] = useState("");
+  const [mode, setMode] = useState("personal");
   const mounted = useRef(false);
   const header = useRef(null);
-  const color = useWaveVisual(header);
+  const { color, title, lyric } = useWaveVisual(header);
 
-  async function refresh() {
+  async function refresh(nextMode = "personal") {
     setLoading(true);
     setNotice("");
     try {
-      const result = await buildWave(mix.tracks);
-      if (mounted.current) setMix(result);
+      const result = await buildWave(mix.tracks, nextMode);
+      if (mounted.current) {
+        setMix(result);
+        setMode(nextMode);
+      }
     } catch (error) {
       if (mounted.current) setNotice(error.message || "Не удалось обновить подборку.");
     } finally {
@@ -307,13 +377,17 @@ function WavePage() {
   return h("main", { className: "moya-volna" },
     h("style", null, waveStyles),
     h("header", { className: "wave-header", ref: header, style: color ? { "--wave-cover-color": color } : undefined },
-      h("div", { className: "wave-art", "aria-hidden": true }),
-      h("h1", null, "Моя волна"),
-      h("p", null, "Музыка по твоим последним прослушиваниям и любимым трекам."),
-      h("div", { className: "wave-actions" },
-        h("button", { className: "wave-start", disabled: !mix.tracks.length || loading || playing,
-          onClick: () => play(mix.tracks[0], mix.tracks.slice(1)) }, "Слушать волну"),
-        h("button", { disabled: loading || playing, onClick: refresh }, "Обновить подборку"))),
+      h("div", { className: "wave-intro" },
+        h("h1", null, "Моя волна"),
+        h("div", { className: "wave-actions" },
+          h("button", { className: "wave-start", disabled: !mix.tracks.length || loading || playing,
+            onClick: () => play(mix.tracks[0], mix.tracks.slice(1)) }, "Слушать волну"),
+          h("button", { disabled: loading || playing, onClick: () => refresh(mode) }, "Обновить"),
+          h("button", { disabled: loading || playing, "aria-pressed": mode === "liked",
+            onClick: () => refresh(mode === "liked" ? "personal" : "liked") }, "По любимым"))),
+      h("section", { className: "wave-now", "aria-label": "Сейчас играет" },
+        h("h2", null, title || "Сейчас ничего не играет"),
+        lyric ? h("p", { className: "wave-lyric" }, lyric) : null)),
     h("div", { className: "wave-status", role: "status" },
       loading ? "Подбираю музыку…" : notice || (mix.missing.length ? "Недоступные источники — " + mix.missing.join(", ") + "." : "")),
     mix.tracks.length ? h("section", { "aria-label": "Подборка" },
@@ -331,10 +405,13 @@ function WavePage() {
 
 const waveStyles = `
 .moya-volna{color:#f9f5ff;background:#161222;min-height:100vh;padding:clamp(16px,4vw,48px);font:inherit}
-.moya-volna .wave-header{--wave-cover-color:#9a80e5;--wave-pulse:0;--wave-drift:.5;--wave-ink:#111018;isolation:isolate;position:relative;overflow:hidden;background-color:color-mix(in srgb,var(--wave-cover-color) 36%,var(--wave-ink));border-radius:20px;padding:clamp(22px,6vw,72px);border:1px solid color-mix(in srgb,var(--wave-cover-color) 58%,var(--wave-ink));transition:background-color .65s,border-color .65s}
-.moya-volna .wave-art{position:absolute;z-index:-1;inset:-65% -32% -70% 37%;opacity:calc(.48 + var(--wave-pulse)*.25);transform:translateX(calc(var(--wave-drift)*-3%)) rotate(-25deg) scale(calc(1 + var(--wave-pulse)*.055));transform-origin:75% 50%;background:repeating-radial-gradient(ellipse at 70% 50%,transparent 0 20px,color-mix(in srgb,var(--wave-cover-color) 80%,white) 21px 22px,transparent 23px 34px,color-mix(in srgb,var(--wave-cover-color) 44%,white) 35px 36px);mask-image:linear-gradient(90deg,transparent 13%,black 78%)}
-.moya-volna h1{font-family:var(--encore-text-font-family,inherit);font-size:clamp(38px,8vw,95px);font-weight:800;line-height:1;letter-spacing:-.055em;margin:0}
-.moya-volna p{color:#eee4ff;max-width:37ch;line-height:1.55;margin:18px 0 26px}
+.moya-volna .wave-header{--wave-cover-color:#9a80e5;--wave-pulse:0;--wave-ink:#111018;isolation:isolate;position:relative;overflow:hidden;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:center;gap:clamp(20px,5vw,58px);background-color:color-mix(in srgb,var(--wave-cover-color) 30%,var(--wave-ink));border-radius:20px;padding:clamp(20px,4vw,48px);border:1px solid color-mix(in srgb,var(--wave-cover-color) 58%,var(--wave-ink));transition:background-color .65s,border-color .65s}
+.moya-volna .wave-header::before{content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;opacity:calc(var(--wave-pulse)*.23);background:radial-gradient(ellipse at 70% 40%,color-mix(in srgb,var(--wave-cover-color) 56%,white),transparent 82%)}
+.moya-volna h1{font-family:var(--encore-text-font-family,inherit);font-size:clamp(32px,5vw,54px);font-weight:800;line-height:1;letter-spacing:-.048em;margin:0 0 22px}
+.moya-volna .wave-now{min-width:0;min-height:112px;display:flex;flex-direction:column;justify-content:center;border-inline-start:1px solid #ffffff36;padding-inline-start:clamp(16px,3vw,34px)}
+.moya-volna .wave-now h2{color:#fff;font-size:clamp(17px,2.4vw,25px);line-height:1.2;margin:0;overflow-wrap:anywhere}
+.moya-volna .wave-lyric{color:#fff;font-size:clamp(17px,2.6vw,32px);font-weight:700;line-height:1.22;margin:12px 0 0;overflow-wrap:anywhere}
+.moya-volna .wave-actions button[aria-pressed="true"]{border-color:white;box-shadow:inset 0 0 0 1px white}
 .moya-volna button{font:inherit;color:inherit;cursor:pointer}
 .moya-volna button:disabled{opacity:.55;cursor:default}
 .moya-volna button:focus-visible{outline:2px solid #f4c5d5;outline-offset:3px}
@@ -350,7 +427,7 @@ const waveStyles = `
 .moya-volna .wave-track span,.moya-volna .wave-reason{font-size:.875em;color:#d0bfe7}
 .moya-volna .wave-play{color:#f4c5d5;margin-right:8px}
 @media(prefers-reduced-motion:reduce){.moya-volna .wave-header,.moya-volna .wave-actions button{transition:none}}
-@media(max-width:560px){.moya-volna .wave-reason{display:none}.moya-volna .wave-row{grid-template-columns:48px minmax(0,1fr) auto}}
+@media(max-width:560px){.moya-volna .wave-header{grid-template-columns:minmax(0,1fr)}.moya-volna .wave-now{min-height:80px;border-inline-start:0;border-top:1px solid #ffffff36;padding:16px 0 0}.moya-volna .wave-reason{display:none}.moya-volna .wave-row{grid-template-columns:48px minmax(0,1fr) auto}}
 `;
 
 function render() {
