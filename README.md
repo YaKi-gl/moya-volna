@@ -108,10 +108,9 @@ spicetify config spotify_path "/Applications/Spotify.app/Contents/Resources"
 
 ### Шаг 3. Скачай и распакуй «Мою волну»
 
-1. Войди в GitHub под аккаунтом, у которого есть доступ к этому приватному репозиторию.
-2. Скачай [**moya-volna.zip**](https://github.com/YaKi-gl/moya-volna/releases/latest/download/moya-volna.zip). На странице [Releases](https://github.com/YaKi-gl/moya-volna/releases/latest) этот файл находится в разделе **Assets**.
-3. Открой **Загрузки**. На Mac дважды щёлкни по ZIP. На Windows нажми на него правой кнопкой и выбери **Извлечь всё**.
-4. Найди распакованную папку **`moya-volna`**. Внутри неё должны сразу лежать файлы `index.js`, `manifest.json` и `learning.js`. Если Windows создала две папки с одинаковым именем, бери внутреннюю, где лежат эти файлы.
+1. Скачай [**moya-volna.zip**](https://github.com/YaKi-gl/moya-volna/releases/latest/download/moya-volna.zip). На странице [Releases](https://github.com/YaKi-gl/moya-volna/releases/latest) этот файл находится в разделе **Assets**.
+2. Открой **Загрузки**. На Mac дважды щёлкни по ZIP. На Windows нажми на него правой кнопкой и выбери **Извлечь всё**.
+3. Найди распакованную папку **`moya-volna`**. Внутри неё должны сразу лежать файлы `index.js`, `manifest.json` и `learning.js`. Если Windows создала две папки с одинаковым именем, бери внутреннюю, где лежат эти файлы.
 
 ### Шаг 4. Скопируй папку в Spicetify
 
@@ -155,7 +154,7 @@ spicetify backup apply
 
 | Что видишь | Что сделать |
 |---|---|
-| GitHub показывает **404** вместо ZIP | Войди в GitHub и проверь, есть ли у аккаунта доступ к приватному репозиторию. |
+| GitHub показывает **404** вместо ZIP | Открой страницу [последнего релиза](https://github.com/YaKi-gl/moya-volna/releases/latest) и выбери `moya-volna.zip` в разделе **Assets**. |
 | `spicetify` не найден | После установки закрой и снова открой терминал. Повтори `spicetify --version`. |
 | Spicetify пишет, что не нашёл Spotify или настройки | Открой настольный Spotify и войди в аккаунт. На Mac проверь, что приложение лежит в **Программах**. Если нужно, выполни команду `spotify_path` из инструкции для macOS выше. |
 | Команда прошла, вкладки нет | Проверь путь `CustomApps/moya-volna/manifest.json`, выполни `spicetify apply` и полностью перезапусти Spotify. |
