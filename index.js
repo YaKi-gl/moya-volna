@@ -71,7 +71,7 @@ async function latestWaveLikes() {
 }
 
 const waveMoods = { "": "Любое", sad: "Грустное", positive: "Весёлое", calm: "Спокойное", energetic: "Драйвовое" };
-const waveActivities = { "": "Любое занятие", road: "В дороге", workout: "Тренируюсь", gaming: "Играю", sleep: "Засыпаю", chill: "Чилю" };
+const waveActivities = { "": "Любое занятие", road: "В дороге", work: "Работаю", workout: "Тренируюсь", gaming: "Играю", sleep: "Засыпаю", chill: "Чилю" };
 const waveLanguages = { "": "Любой", foreign: "Иностранный", russian: "Русский", instrumental: "Без слов" };
 const waveSettingsKey = "moya-volna:settings:v1";
 
@@ -80,7 +80,7 @@ function loadWaveSettings() {
     const saved = JSON.parse(localStorage.getItem(waveSettingsKey) || "{}");
     return {
       mood: Object.hasOwn(waveMoods, saved?.mood) ? saved.mood : "",
-      activity: Object.hasOwn(waveActivities, saved?.activity) ? saved.activity : saved?.mood === "road" ? "road" : "",
+      activity: Object.hasOwn(waveActivities, saved?.activity) ? saved.activity : Object.hasOwn(waveActivities, saved?.mood) ? saved.mood : "",
       language: Object.hasOwn(waveLanguages, saved?.language) ? saved.language : ""
     };
   } catch {

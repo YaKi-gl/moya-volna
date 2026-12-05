@@ -7,6 +7,7 @@ const waveFilterHintMap = {
     energetic: { filter: "high energy", genre: "electro house", reason: "Драйвовое настроение" }
   },
   activity: {
+    work: { filter: "deep focus", genre: "minimal ambient", reason: "Для работы" },
     road: { filter: "driving", genre: "classic rock", reason: "В дорогу" },
     workout: { filter: "workout", genre: "hardstyle", reason: "Для тренировки" },
     gaming: { filter: "gaming soundtrack", genre: "synthwave", reason: "Для игры" },
@@ -110,6 +111,7 @@ const waveMoodWords = {
   energetic: /(?:^|[^\p{L}])(high energy|upbeat|rush|power|энерг|драйв|скорост)/iu
 };
 const waveActivityWords = {
+  work: /(?:^|[^\p{L}])(focus|concentrat|productiv|deep work|сосредоточ|концентрац|работ)/iu,
   road: /(?:^|[^\p{L}])(road|drive|driving|highway|journey|travel|дорог|путь|еду|машин)/iu,
   workout: /(?:^|[^\p{L}])(workout|training|fitness|gym|тренир|трениров|разминк)/iu,
   gaming: /(?:^|[^\p{L}])(gaming|game|soundtrack|arcade|boss battle|игр|саундтрек)/iu,
