@@ -18,7 +18,7 @@ function normalizeWaveTrack(track) {
       id: waveArtistId(artist),
       name: artist.name || artist.profile?.name
     })),
-    album: { images: album?.images || album?.coverArt?.sources || [] },
+    album: { images: [...(album?.images || []), ...(album?.coverArt?.sources || [])] },
     duration_ms: track.duration_ms ?? track.duration?.milliseconds ?? track.duration?.totalMilliseconds ?? track.trackDuration?.totalMilliseconds,
     is_playable: track.is_playable ?? track.isPlayable ?? track.playability?.playable
   };
@@ -199,21 +199,41 @@ async function buildWave(previous = [], mode = "personal") {
   return { tracks, summary };
 }
 
-function waveArtworkUrl(item) {
+function waveArtworkUrls(item, preferSmall = false) {
   const sources = [
     item?.metadata?.image_xlarge_url,
     item?.metadata?.image_large_url,
     item?.metadata?.image_url,
-    item?.images?.[0]?.url,
-    item?.album?.images?.[0]?.url
+    ...(item?.images || []),
+    ...(item?.album?.images || []),
+    ...(item?.albumOfTrack?.coverArt?.sources || [])
   ];
-  for (const artwork of sources) {
+  if (preferSmall) sources.reverse();
+  const urls = new Set();
+  for (const image of sources) {
+    const artwork = typeof image === "string" ? image : image?.url || image?.uri;
     if (typeof artwork !== "string") continue;
-    const spotifyImage = /^spotify:image:([a-f0-9]+)$/i.exec(artwork);
-    const url = spotifyImage ? "https://i.scdn.co/image/" + spotifyImage[1] : artwork;
-    if (/^https:\/\/(?:i\.scdn\.co|image-cdn(?:-[a-z0-9]+)?\.spotifycdn\.com)\//i.test(url)) return url;
+    const id = /^spotify:image:([a-f0-9]+)$/i.exec(artwork)?.[1];
+    const url = id ? "https://i.scdn.co/image/" + id : artwork;
+    const source = /^https:\/\/(i\.scdn\.co|image-cdn(?:-[a-z0-9]+)?\.spotifycdn\.com)(\/image\/[a-f0-9]+)$/i.exec(url);
+    if (!source) continue;
+    urls.add(url);
+    const fallback = source[1].toLowerCase() === "i.scdn.co" ? "image-cdn-ak.spotifycdn.com" : "i.scdn.co";
+    urls.add("https://" + fallback + source[2]);
+    if (urls.size >= 4) break;
   }
-  return null;
+  return [...urls].slice(0, 4);
+}
+
+function WaveCover({ urls, large = false }) {
+  const { createElement: h, useState } = Spicetify.React;
+  const [index, setIndex] = useState(0);
+  const css = large ? "wave-now-cover" : "wave-cover";
+  const alt = large ? "Обложка текущего трека" : "";
+  return urls[index]
+    ? h("img", { key: urls[index], className: css, src: urls[index], alt, loading: large ? "eager" : "lazy",
+      onError: () => setIndex((current) => Math.max(current, index + 1)) })
+    : h("span", { className: css + " wave-cover-missing", "aria-hidden": true }, "♪");
 }
 
 function waveArtworkColor(url) {
@@ -272,8 +292,6 @@ function waveWordTimings(lines, duration) {
     const next = lines[index + 1]?.at || duration || line.at + 3500;
     const end = next > line.at ? next : line.at + 3500;
     const tokens = [...line.words.matchAll(/\S+/gu)];
-    const total = tokens.reduce((sum, token) => sum + token[0].length + 2, 0);
-    const interval = Math.min(end - line.at, Math.max(1600, tokens.length * 570));
     const syllables = Array.isArray(line.syllables) ? line.syllables : [];
     const marks = [];
     let offset = 0;
@@ -289,13 +307,11 @@ function waveWordTimings(lines, duration) {
       marks.push({ until: offset, at: start });
     }
     const exact = tokens.length > 0 && offset >= tokens.at(-1).index + tokens.at(-1)[0].length;
-    let elapsed = 0;
-    const segments = tokens.map((token, wordIndex) => {
-      const at = exact ? marks.find((mark) => mark.until > token.index).at
-        : line.at + interval * elapsed / (total || 1);
-      elapsed += token[0].length + 2;
-      return { text: token[0], at, index: wordIndex };
-    });
+    const segments = exact ? tokens.map((token, wordIndex) => ({
+      text: token[0],
+      at: marks.find((mark) => mark.until > token.index).at,
+      index: wordIndex
+    })) : [];
     return { at: line.at, words: line.words.trim(), segments };
   });
 }
@@ -321,7 +337,7 @@ function useWaveVisual(page) {
   const [color, setColor] = useState(null);
   const [title, setTitle] = useState("");
   const [lyric, setLyric] = useState({ line: null, index: -1, message: "" });
-  const [artwork, setArtwork] = useState(null);
+  const [artwork, setArtwork] = useState([]);
 
   useEffect(() => {
     const player = Spicetify.Player;
@@ -344,7 +360,7 @@ function useWaveVisual(page) {
       const position = player.getProgress();
       if (!Number.isFinite(position)) return;
       const line = latestAt(lines, position);
-      if (!line?.segments.length || /^[♪♫♩♬\s·…-]+$/u.test(line.words)) {
+      if (!line?.words || /^[♪♫♩♬\s·…-]+$/u.test(line.words)) {
         showLyric("♪");
         return;
       }
@@ -376,7 +392,7 @@ function useWaveVisual(page) {
       const current = ++request;
       syncGlow();
       setTitle(uri ? item.name || item.metadata?.title || "Текущий трек" : "");
-      const playerArtwork = waveArtworkUrl(item);
+      const playerArtwork = waveArtworkUrls(item);
       setArtwork(playerArtwork);
       showLyric(waveTrack(item) ? "Загружаю текст…" : "");
       if (!uri) {
@@ -384,11 +400,11 @@ function useWaveVisual(page) {
         return;
       }
 
-      const artworkPromise = playerArtwork || !waveTrack(item)
+      const artworkPromise = playerArtwork.length || !waveTrack(item)
         ? Promise.resolve(playerArtwork)
-        : waveApi("tracks/" + uri.split(":")[2]).then(waveArtworkUrl).catch(() => null);
-      void artworkPromise.then((url) => {
-        if (current === request && url) setArtwork(url);
+        : waveApi("tracks/" + uri.split(":")[2]).then((track) => waveArtworkUrls(track)).catch(() => []);
+      void artworkPromise.then((urls) => {
+        if (current === request && urls.length && urls !== playerArtwork) setArtwork(urls);
       });
 
       void (async () => {
@@ -401,7 +417,7 @@ function useWaveVisual(page) {
           // Fall back to the cover image.
         }
         if (current !== request) return;
-        next ||= await waveArtworkColor(await artworkPromise);
+        next ||= await waveArtworkColor((await artworkPromise)[0]);
         if (current !== request) return;
         const hash = [...uri].reduce((value, char) => (Math.imul(value, 31) + char.charCodeAt(0)) >>> 0, 0);
         setColor(next || "hsl(" + hash % 360 + " 52% 56%)");
@@ -476,9 +492,7 @@ function WavePage() {
   const lyricBox = useRef(null);
   const activeWord = useRef(null);
   const { color, title, lyric, artwork } = useWaveVisual(page);
-  const [failedArtwork, setFailedArtwork] = useState(null);
-  const hasLyric = Boolean(lyric.line && lyric.index >= 0);
-  const showArtwork = Boolean(artwork && artwork !== failedArtwork);
+  const hasLyric = Boolean(lyric.line && (!lyric.line.segments.length || lyric.index >= 0));
 
   useEffect(() => {
     const box = lyricBox.current;
@@ -554,7 +568,7 @@ function WavePage() {
       h("section", { className: "wave-now", "aria-label": "Сейчас играет" },
         h("h2", null, title || "Сейчас ничего не играет"),
         hasLyric ? h("p", { className: "wave-lyric", ref: lyricBox, "aria-label": lyric.line.words },
-          h("span", { key: lyric.line.at, "aria-hidden": true },
+          !lyric.line.segments.length ? lyric.line.words : h("span", { key: lyric.line.at, "aria-hidden": true },
             lyric.line.segments.map((word) => h(Spicetify.React.Fragment, { key: word.index },
               word.index ? " " : "",
               h("span", {
@@ -562,18 +576,17 @@ function WavePage() {
                 "data-state": word.index === lyric.index ? "active" : word.index < lyric.index ? "shown" : "pending",
                 ref: word.index === lyric.index ? activeWord : undefined
               }, word.text)))))
-          : showArtwork ? h("img", { key: artwork, className: "wave-now-cover", src: artwork, alt: "Обложка текущего трека",
-            onError: () => setFailedArtwork(artwork) })
+          : artwork.length ? h(WaveCover, { key: artwork.join("|"), urls: artwork, large: true })
           : lyric.message ? h("p", { className: "wave-lyric wave-lyric-message" }, lyric.message) : null)),
 
     h("div", { className: "wave-status", role: "status" },
       loading ? "Подбираю музыку…" : notice || mix.summary),
     mix.tracks.length ? h("section", { "aria-label": "Подборка" },
       h("ol", { className: "wave-list" }, mix.tracks.map((track) => {
-        const cover = track.album?.images?.at(-1)?.url;
+        const covers = waveArtworkUrls(track, true);
         return h("li", { key: track.uri },
           h("button", { className: "wave-row", disabled: playing || loading, onClick: () => play(track) },
-            cover ? h("img", { src: cover, alt: "", loading: "lazy", width: 48, height: 48 }) : h("span", { className: "wave-cover" }),
+            h(WaveCover, { key: covers.join("|"), urls: covers }),
             h("span", { className: "wave-track" }, h("strong", null, track.name),
               h("span", null, track.artists?.map((artist) => artist.name).join(", "))),
             h("span", { className: "wave-reason" }, track.reason),
@@ -591,6 +604,7 @@ const waveStyles = `
 .moya-volna .wave-now h2{color:#fff;font-size:clamp(17px,2.4vw,25px);line-height:1.2;margin:0;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .moya-volna .wave-lyric{position:relative;overflow:hidden;min-height:0;color:#fff;font-size:clamp(17px,2.6vw,32px);font-weight:700;line-height:1.26;margin:0;overflow-wrap:anywhere}
 .moya-volna .wave-now-cover{display:block;block-size:100%;max-block-size:132px;inline-size:auto;max-inline-size:100%;aspect-ratio:1;object-fit:contain;justify-self:start;align-self:start;border-radius:8px;animation:wave-cover-in 180ms ease-out both}
+.moya-volna .wave-cover-missing{display:grid;place-items:center;background:color-mix(in srgb,var(--wave-cover-color) 20%,#211b2e);color:#e3d6fa}
 .moya-volna .wave-lyric-message{color:#e3d6fa;font-size:.95em;font-weight:600}
 @keyframes wave-cover-in{from{opacity:0}to{opacity:1}}
 .moya-volna .wave-word{display:inline-block;max-inline-size:100%;opacity:.82}
