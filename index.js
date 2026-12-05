@@ -257,26 +257,60 @@ function beatGlow(beats, position) {
   return Math.max(0, 1 - (position - beat.at) / beat.fade) ** 2;
 }
 
-async function waveLyrics(uri) {
+function waveWordTimings(lines, duration) {
+  return lines.map((line, index) => {
+    const next = lines[index + 1]?.at || duration || line.at + 3500;
+    const end = next > line.at ? next : line.at + 3500;
+    const tokens = [...line.words.matchAll(/\S+/gu)];
+    const total = tokens.reduce((sum, token) => sum + token[0].length + 2, 0);
+    const interval = Math.min(end - line.at, Math.max(1600, tokens.length * 570));
+    const syllables = Array.isArray(line.syllables) ? line.syllables : [];
+    const marks = [];
+    let offset = 0;
+    let last = line.at;
+    const first = Number(syllables[0]?.startTimeMs ?? syllables[0]?.startMs);
+    const relative = first < line.at;
+    for (const part of syllables) {
+      const length = Number(part.numChars);
+      const start = Number(part.startTimeMs ?? part.startMs) + (relative ? line.at : 0);
+      if (!Number.isInteger(length) || length < 1 || !Number.isFinite(start) || start < last || start >= end) break;
+      offset += length;
+      last = start;
+      marks.push({ until: offset, at: start });
+    }
+    const exact = tokens.length > 0 && offset >= tokens.at(-1).index + tokens.at(-1)[0].length;
+    let elapsed = 0;
+    const segments = tokens.map((token, wordIndex) => {
+      const at = exact ? marks.find((mark) => mark.until > token.index).at
+        : line.at + interval * elapsed / (total || 1);
+      elapsed += token[0].length + 2;
+      return { text: token[0], at, index: wordIndex };
+    });
+    return { at: line.at, words: line.words.trim(), segments };
+  });
+}
+
+async function waveLyrics(uri, duration) {
   const id = uri.split(":")[2];
   const response = await Spicetify.CosmosAsync.get(
     "https://spclient.wg.spotify.com/color-lyrics/v2/track/" + id +
     "?format=json&vocalRemoval=false&market=from_token"
   );
   const lyrics = response?.lyrics;
-  if (lyrics?.syncType !== "LINE_SYNCED" || !Array.isArray(lyrics.lines)) return [];
-  return lyrics.lines
+  if (!["LINE_SYNCED", "SYLLABLE_SYNCED"].includes(lyrics?.syncType) || !Array.isArray(lyrics.lines)) return [];
+  const lines = lyrics.lines
     .filter((line) => line.startTimeMs != null && typeof line.words === "string")
-    .map((line) => ({ at: Number(line.startTimeMs), words: line.words.trim() }))
+    .map((line) => ({ at: Number(line.startTimeMs), words: line.words, syllables: line.syllables }))
     .filter(({ at }) => Number.isFinite(at) && at >= 0)
     .sort((a, b) => a.at - b.at);
+  return waveWordTimings(lines, duration);
 }
 
-function useWaveVisual(header) {
+function useWaveVisual(page) {
   const { useEffect, useState } = Spicetify.React;
   const [color, setColor] = useState(null);
   const [title, setTitle] = useState("");
-  const [lyric, setLyric] = useState("");
+  const [lyric, setLyric] = useState({ line: null, index: -1, message: "" });
 
   useEffect(() => {
     const player = Spicetify.Player;
@@ -286,32 +320,38 @@ function useWaveVisual(header) {
     let lines = [];
     let request = 0;
     let frame = 0;
-    let lyricText = "";
+    let shown = { line: null, index: -1, message: "" };
 
-    function showLyric(text) {
-      if (text === lyricText) return;
-      lyricText = text;
-      setLyric(text);
+    function showLyric(message, line = null, index = -1) {
+      if (shown.line === line && shown.index === index && shown.message === message) return;
+      shown = { line, index, message };
+      setLyric(shown);
     }
 
     function syncLyric() {
       if (!lines.length || player.data?.item?.uri !== trackUri) return;
-      const line = latestAt(lines, player.getProgress());
-      showLyric(line?.words || "♪");
+      const position = player.getProgress();
+      if (!Number.isFinite(position)) return;
+      const line = latestAt(lines, position);
+      if (!line?.segments.length) {
+        showLyric("♪");
+        return;
+      }
+      showLyric("", line, latestAt(line.segments, position)?.index ?? -1);
     }
 
     function drawGlow() {
       frame = 0;
       const position = player.getProgress();
       const intensity = Number.isFinite(position) ? beatGlow(beats, position) : 0;
-      header.current?.style.setProperty("--wave-pulse", intensity.toFixed(3));
+      page.current?.style.setProperty("--wave-pulse", intensity.toFixed(3));
       frame = requestAnimationFrame(drawGlow);
     }
 
     function syncGlow() {
       cancelAnimationFrame(frame);
       frame = 0;
-      header.current?.style.removeProperty("--wave-pulse");
+      page.current?.style.removeProperty("--wave-pulse");
       if (beats.length && !reduced.matches && player.isPlaying()) drawGlow();
     }
 
@@ -348,7 +388,7 @@ function useWaveVisual(header) {
       })();
 
       if (!waveTrack(item)) return;
-      void waveLyrics(uri).catch(() => []).then((result) => {
+      void waveLyrics(uri, player.getDuration?.()).catch(() => []).then((result) => {
         if (current !== request) return;
         lines = result;
         if (lines.length) syncLyric();
@@ -372,7 +412,7 @@ function useWaveVisual(header) {
     player.addEventListener("songchange", changeTrack);
     player.addEventListener("onplaypause", syncGlow);
     reduced.addEventListener("change", syncGlow);
-    const lyricTimer = setInterval(syncLyric, 100);
+    const lyricTimer = setInterval(syncLyric, 50);
     changeTrack();
     return () => {
       request++;
@@ -382,7 +422,7 @@ function useWaveVisual(header) {
       player.removeEventListener("onplaypause", syncGlow);
       reduced.removeEventListener("change", syncGlow);
     };
-  }, [header]);
+  }, [page]);
 
   return { color, title, lyric };
 }
@@ -395,8 +435,25 @@ function WavePage() {
   const [notice, setNotice] = useState("");
   const [mode, setMode] = useState("personal");
   const mounted = useRef(false);
-  const header = useRef(null);
-  const { color, title, lyric } = useWaveVisual(header);
+  const page = useRef(null);
+  const lyricBox = useRef(null);
+  const activeWord = useRef(null);
+  const { color, title, lyric } = useWaveVisual(page);
+
+  useEffect(() => {
+    const box = lyricBox.current;
+    const word = activeWord.current;
+    if (!box) return;
+    if (!word) {
+      box.scrollTop = 0;
+      return;
+    }
+    if (word.offsetTop < box.scrollTop) {
+      box.scrollTop = word.offsetTop;
+    } else if (word.offsetTop + word.offsetHeight > box.scrollTop + box.clientHeight) {
+      box.scrollTop = word.offsetTop + word.offsetHeight - box.clientHeight;
+    }
+  }, [lyric]);
 
   async function refresh(nextMode = "personal") {
     setLoading(true);
@@ -439,9 +496,9 @@ function WavePage() {
     }
   }
 
-  return h("main", { className: "moya-volna" },
+  return h("main", { className: "moya-volna", ref: page, style: color ? { "--wave-cover-color": color } : undefined },
     h("style", null, waveStyles),
-    h("header", { className: "wave-header", ref: header, style: color ? { "--wave-cover-color": color } : undefined },
+    h("header", { className: "wave-header" },
       h("div", { className: "wave-intro" },
         h("h1", null, "Моя волна"),
         h("div", { className: "wave-actions" },
@@ -452,7 +509,17 @@ function WavePage() {
             onClick: () => refresh(mode === "liked" ? "personal" : "liked") }, "По любимым"))),
       h("section", { className: "wave-now", "aria-label": "Сейчас играет" },
         h("h2", null, title || "Сейчас ничего не играет"),
-        lyric ? h("p", { className: "wave-lyric" }, lyric) : null)),
+        h("p", { className: "wave-lyric", ref: lyricBox, "aria-label": lyric.line?.words || undefined },
+          lyric.line ? h("span", { key: lyric.line.at, "aria-hidden": true },
+            lyric.line.segments.map((word) => h(Spicetify.React.Fragment, { key: word.index },
+              word.index ? " " : "",
+              h("span", {
+                className: "wave-word",
+                "data-state": word.index === lyric.index ? "active" : word.index < lyric.index ? "shown" : "pending",
+                ref: word.index === lyric.index ? activeWord : undefined
+              }, word.text))))
+            : lyric.message))),
+
     h("div", { className: "wave-status", role: "status" },
       loading ? "Подбираю музыку…" : notice || mix.summary),
     mix.tracks.length ? h("section", { "aria-label": "Подборка" },
@@ -469,13 +536,18 @@ function WavePage() {
 }
 
 const waveStyles = `
-.moya-volna{color:#f9f5ff;background:#161222;min-height:100vh;padding:clamp(16px,4vw,48px);font:inherit}
-.moya-volna .wave-header{--wave-cover-color:#9a80e5;--wave-pulse:0;--wave-ink:#111018;isolation:isolate;position:relative;overflow:hidden;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:center;gap:clamp(20px,5vw,58px);background-color:color-mix(in srgb,var(--wave-cover-color) 30%,var(--wave-ink));border-radius:20px;padding:clamp(20px,4vw,48px);border:1px solid color-mix(in srgb,var(--wave-cover-color) 58%,var(--wave-ink));transition:background-color .65s,border-color .65s}
+.moya-volna{--wave-cover-color:#9a80e5;--wave-pulse:0;--wave-ink:#111018;container-type:inline-size;isolation:isolate;position:relative;color:#f9f5ff;background-color:color-mix(in srgb,var(--wave-cover-color) 9%,#14101d);min-height:100vh;padding:clamp(16px,4vw,48px);font:inherit;transition:background-color .65s}
+.moya-volna::before{content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;opacity:calc(.78 + var(--wave-pulse)*.2);background:radial-gradient(ellipse 75% 420px at 50% 140px,color-mix(in srgb,var(--wave-cover-color) 47%,transparent),transparent 92%),linear-gradient(180deg,transparent 15%,color-mix(in srgb,var(--wave-cover-color) 8%,transparent) 100%)}
+.moya-volna .wave-header{box-sizing:border-box;block-size:270px;isolation:isolate;position:relative;overflow:hidden;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:center;gap:clamp(16px,4vw,50px);background-color:color-mix(in srgb,var(--wave-cover-color) 29%,var(--wave-ink));border-radius:20px;padding:clamp(18px,3vw,34px);border:1px solid color-mix(in srgb,var(--wave-cover-color) 58%,var(--wave-ink));box-shadow:0 12px 64px -12px color-mix(in srgb,var(--wave-cover-color) 49%,transparent),0 0 120px -28px color-mix(in srgb,var(--wave-cover-color) 34%,transparent);transition:background-color .65s,border-color .65s,box-shadow .65s}
 .moya-volna .wave-header::before{content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;opacity:calc(var(--wave-pulse)*.23);background:radial-gradient(ellipse at 70% 40%,color-mix(in srgb,var(--wave-cover-color) 56%,white),transparent 82%)}
 .moya-volna h1{font-family:var(--encore-text-font-family,inherit);font-size:clamp(32px,5vw,54px);font-weight:800;line-height:1;letter-spacing:-.048em;margin:0 0 22px}
-.moya-volna .wave-now{min-width:0;min-height:112px;display:flex;flex-direction:column;justify-content:center;border-inline-start:1px solid #ffffff36;padding-inline-start:clamp(16px,3vw,34px)}
-.moya-volna .wave-now h2{color:#fff;font-size:clamp(17px,2.4vw,25px);line-height:1.2;margin:0;overflow-wrap:anywhere}
-.moya-volna .wave-lyric{color:#fff;font-size:clamp(17px,2.6vw,32px);font-weight:700;line-height:1.22;margin:12px 0 0;overflow-wrap:anywhere}
+.moya-volna .wave-now{min-width:0;min-height:0;block-size:150px;display:grid;grid-template-rows:auto minmax(0,1fr);align-content:center;align-self:center;gap:8px;border-inline-start:1px solid #ffffff36;padding-inline-start:clamp(16px,3vw,34px)}
+.moya-volna .wave-now h2{color:#fff;font-size:clamp(17px,2.4vw,25px);line-height:1.2;margin:0;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.moya-volna .wave-lyric{position:relative;overflow:hidden;min-height:0;color:#fff;font-size:clamp(17px,2.6vw,32px);font-weight:700;line-height:1.26;margin:0;overflow-wrap:anywhere}
+.moya-volna .wave-word{display:inline-block;max-inline-size:100%;opacity:.82}
+.moya-volna .wave-word[data-state="pending"]{opacity:0}
+.moya-volna .wave-word[data-state="active"]{opacity:1;text-shadow:0 0 15px color-mix(in srgb,var(--wave-cover-color) 65%,white);animation:wave-word-in 155ms cubic-bezier(.16,1,.3,1) both}
+@keyframes wave-word-in{from{opacity:0;transform:translateY(.17em) scale(.96)}to{opacity:1;transform:none}}
 .moya-volna .wave-actions button[aria-pressed="true"]{border-color:white;box-shadow:inset 0 0 0 1px white}
 .moya-volna button{font:inherit;color:inherit;cursor:pointer}
 .moya-volna button:disabled{opacity:.55;cursor:default}
@@ -491,8 +563,8 @@ const waveStyles = `
 .moya-volna .wave-track>*{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .moya-volna .wave-track span,.moya-volna .wave-reason{font-size:.875em;color:#d0bfe7}
 .moya-volna .wave-play{color:#f4c5d5;margin-right:8px}
-@media(prefers-reduced-motion:reduce){.moya-volna .wave-header,.moya-volna .wave-actions button{transition:none}}
-@media(max-width:560px){.moya-volna .wave-header{grid-template-columns:minmax(0,1fr)}.moya-volna .wave-now{min-height:80px;border-inline-start:0;border-top:1px solid #ffffff36;padding:16px 0 0}.moya-volna .wave-reason{display:none}.moya-volna .wave-row{grid-template-columns:48px minmax(0,1fr) auto}}
+@media(prefers-reduced-motion:reduce){.moya-volna,.moya-volna .wave-header,.moya-volna .wave-actions button{transition:none}.moya-volna .wave-word[data-state]{opacity:1;animation:none;text-shadow:none}}
+@container(max-width:560px){.moya-volna .wave-header{block-size:330px;grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);gap:16px}.moya-volna .wave-now{block-size:100%;box-sizing:border-box;border-inline-start:0;border-top:1px solid #ffffff36;padding:13px 0 0}.moya-volna .wave-reason{display:none}.moya-volna .wave-row{grid-template-columns:48px minmax(0,1fr) auto}}
 `;
 
 function render() {
