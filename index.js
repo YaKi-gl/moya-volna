@@ -47,6 +47,27 @@ async function nativeWaveArtistTracks(artist) {
   });
 }
 
+async function nativeWaveSearch(filter) {
+  const graph = Spicetify.GraphQL;
+  if (!graph?.Request) throw new Error("Spotify catalog search unavailable");
+
+  const definition = graph.Definitions?.searchTracks || {
+    name: "searchTracks",
+    operation: "query",
+    sha256Hash: "b02683192a98dde7966b5e6655a79eeb62713eab703eda9902c932818dd52751",
+    value: null
+  };
+  const searchTerm = filter.replace(/(?:artist|genre):"([^"]+)"/g, "$1");
+  const response = await graph.Request(definition, {
+    searchTerm, offset: 0, limit: 10, includePreReleases: false,
+    includeAlbumPreReleases: false, includeAuthors: false,
+    includeAudiobooks: false, includeEpisodeContentRatingsV2: false
+  });
+  const items = response?.data?.searchV2?.tracksV2?.items;
+  if (!Array.isArray(items)) throw new Error("Invalid Spotify catalog response");
+  return items.map(({ item }) => item?.data).filter(waveTrack).map(normalizeWaveTrack);
+}
+
 async function latestWaveLikes() {
   const library = Spicetify.Platform?.LibraryAPI;
   if (library?.getTracks) {
@@ -181,6 +202,14 @@ async function buildWave(previous = [], mode = "personal", settings = {}) {
     if (!Array.isArray(data?.tracks?.items)) throw new Error("Invalid Spotify search response");
     data.tracks.items.forEach((track, rank) => scoreCandidate(track, rank, query));
   }));
+  let nativeSearchResults = [];
+  if (presetQueries.length && (pool.size < 8 || settings.language === "instrumental")) {
+    const fallbackQueries = presetQueries.filter((query) => query.instrumental || pool.size < 8).slice(0, 7);
+    nativeSearchResults = await Promise.allSettled(fallbackQueries.map(async (query) => {
+      const tracks = await nativeWaveSearch(query.filter);
+      tracks.forEach((track, rank) => scoreCandidate(track, rank, query));
+    }));
+  }
   async function addNativeCandidates() {
     await Promise.allSettled(queries.filter((query) => query.artist).map(async (query) => {
       const tracks = await nativeWaveArtistTracks(query.artist);
@@ -227,7 +256,8 @@ async function buildWave(previous = [], mode = "personal", settings = {}) {
     }).slice(0, 24));
   }
   if (!tracks.length) {
-    throw new Error(results.length && results.every((result) => result.status === "rejected")
+    const searches = [...results, ...nativeSearchResults];
+    throw new Error(!pool.size && searches.length && searches.every((result) => result.status === "rejected")
       ? "Поиск Spotify недоступен. Попробуй обновить подборку позже."
       : hasFilters ? "Под эти настройки не нашлось треков. Попробуй изменить настроение, занятие или язык." : "Для этой волны не нашлось доступных треков.");
   }
