@@ -447,6 +447,23 @@ function useWaveVisual(page) {
   return { color, title, lyric, artwork };
 }
 
+async function playWaveContext(track, rest) {
+  const player = Spicetify.Platform?.PlayerAPI;
+  if (!rest.length || !player?.play) return false;
+
+  try {
+    await player.play(
+      { uri: track.uri, pages: [{ items: [track, ...rest].map(({ uri }) => ({ uri })) }] },
+      { featureIdentifier: "unknown" },
+      { shuffle: false, skipTo: { uri: track.uri, index: 0 } }
+    );
+    return true;
+  } catch {
+    // Older clients can still start a track and append the mix to the queue.
+    return false;
+  }
+}
+
 function WavePage() {
   const { createElement: h, useEffect, useRef, useState } = Spicetify.React;
   const [mix, setMix] = useState({ tracks: [], summary: "" });
@@ -478,7 +495,7 @@ function WavePage() {
     }
   }, [lyric]);
 
-  async function refresh(nextMode = "personal") {
+  async function refresh(nextMode = "personal", autoPlay = false) {
     setLoading(true);
     setNotice("");
     try {
@@ -486,6 +503,7 @@ function WavePage() {
       if (mounted.current) {
         setMix(result);
         setMode(nextMode);
+        if (autoPlay) await play(result.tracks[0], result.tracks.slice(1));
       }
     } catch (error) {
       if (mounted.current) setNotice(error.message || "Не удалось обновить подборку.");
@@ -507,10 +525,13 @@ function WavePage() {
     let started = false;
     try {
       learning?.prepare(track, rest);
-      await Spicetify.Player.playUri(track.uri);
+      const contextStarted = await playWaveContext(track, rest);
+      if (!contextStarted) await Spicetify.Player.playUri(track.uri);
       started = true;
       learning?.confirm(track.uri);
-      if (rest.length) await Spicetify.Platform.PlayerAPI.addToQueue(rest.map(({ uri }) => ({ uri })));
+      if (!contextStarted && rest.length) {
+        await Spicetify.Platform.PlayerAPI.addToQueue(rest.map(({ uri }) => ({ uri })));
+      }
     } catch {
       learning?.cancel((started ? rest : [track, ...rest]).map(({ uri }) => uri));
       setNotice(started ? "Первый трек запущен. Spotify не удалось добавить остальные треки в очередь." : "Spotify не удалось запустить трек.");
@@ -529,7 +550,7 @@ function WavePage() {
             onClick: () => play(mix.tracks[0], mix.tracks.slice(1)) }, "Слушать волну"),
           h("button", { disabled: loading || playing, onClick: () => refresh(mode) }, "Обновить"),
           h("button", { disabled: loading || playing, "aria-pressed": mode === "liked",
-            onClick: () => refresh(mode === "liked" ? "personal" : "liked") }, "По любимым"))),
+            onClick: () => refresh(mode === "liked" ? "personal" : "liked", true) }, "По любимым"))),
       h("section", { className: "wave-now", "aria-label": "Сейчас играет" },
         h("h2", null, title || "Сейчас ничего не играет"),
         hasLyric ? h("p", { className: "wave-lyric", ref: lyricBox, "aria-label": lyric.line.words },
