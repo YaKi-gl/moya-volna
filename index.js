@@ -70,7 +70,25 @@ async function latestWaveLikes() {
   return entries.map((entry) => entry.track).filter(waveTrack).map(normalizeWaveTrack);
 }
 
-async function buildWave(previous = [], mode = "personal") {
+const waveMoods = { "": "Любое", sad: "Грустное", positive: "Позитивное", road: "В дороге", work: "Работаю" };
+const waveLanguages = { "": "Любой", foreign: "Иностранный", russian: "Русский", instrumental: "Без слов" };
+const waveSettingsKey = "moya-volna:settings:v1";
+
+function loadWaveSettings() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(waveSettingsKey) || "{}");
+    return {
+      mood: Object.hasOwn(waveMoods, saved?.mood) ? saved.mood : "",
+      language: Object.hasOwn(waveLanguages, saved?.language) ? saved.language : ""
+    };
+  } catch {
+    return { mood: "", language: "" };
+  }
+}
+
+async function buildWave(previous = [], mode = "personal", settings = {}) {
+  const hasFilters = Boolean(settings.mood || settings.language);
+  const presetQueries = hasFilters ? waveFilterQueries(settings) : [];
   const feedback = globalThis.moyaVolnaLearning?.profile();
   const affinity = (id) => feedback?.artists.get(id) || 0;
   const artistBias = (id) => Math.tanh(affinity(id) / 2);
@@ -121,7 +139,7 @@ async function buildWave(previous = [], mode = "personal") {
     .map((artist) => ({ ...artist, score: artist.score * (1 + 0.75 * artistBias(artist.id)) }))
     .sort((a, b) => b.score - a.score)
     .slice(0, 7);
-  if (!seeds.length && !likedTracks.length) throw new Error("Послушай несколько треков или добавь музыку в «Любимые треки», затем обнови подборку.");
+  if (!seeds.length && !likedTracks.length && !presetQueries.length) throw new Error("Послушай несколько треков или добавь музыку в «Любимые треки», затем обнови подборку.");
 
   const queries = seeds.map((artist) => ({
     filter: 'artist:"' + artist.name.replace(/"/g, "") + '"',
@@ -133,6 +151,7 @@ async function buildWave(previous = [], mode = "personal") {
     queries.push({ filter: 'genre:"' + genre.replace(/"/g, "") + '"', reason: "По жанру " + genre, weight: 2.4 });
   });
 
+  queries.push(...presetQueries);
   const pool = new Map();
   const previousKeys = new Set(previous.map(waveTrackKey));
   function scoreCandidate(track, rank, query) {
@@ -143,7 +162,13 @@ async function buildWave(previous = [], mode = "personal") {
     const preference = artistBias(track.artists?.[0]?.id) * 2;
     const repetitionPenalty = previousKeys.has(key) ? 2 : 0;
     const score = query.weight + preference + 1 / (1 + rank / 4) + Math.random() * 0.9 - repetitionPenalty;
-    if (!pool.has(key) || pool.get(key).score < score) pool.set(key, { ...track, score, reason: query.reason });
+    const previousCandidate = pool.get(key);
+    const waveMoodMatch = query.mood || previousCandidate?.waveMoodMatch;
+    if (!previousCandidate || previousCandidate.score < score) {
+      pool.set(key, { ...track, score, reason: query.reason, waveMoodMatch });
+    } else if (waveMoodMatch) {
+      previousCandidate.waveMoodMatch = waveMoodMatch;
+    }
   }
 
   const results = await Promise.allSettled(queries.map(async (query) => {
@@ -151,14 +176,25 @@ async function buildWave(previous = [], mode = "personal") {
     if (!Array.isArray(data?.tracks?.items)) throw new Error("Invalid Spotify search response");
     data.tracks.items.forEach((track, rank) => scoreCandidate(track, rank, query));
   }));
-  if (pool.size < 8) {
+  async function addNativeCandidates() {
     await Promise.allSettled(queries.filter((query) => query.artist).map(async (query) => {
       const tracks = await nativeWaveArtistTracks(query.artist);
       tracks.forEach((track, rank) => scoreCandidate(track, rank, query));
     }));
   }
 
-  const ranked = [...pool.values()].sort((a, b) => b.score - a.score);
+  async function rankCandidates() {
+    const candidates = [...pool.values()].sort((a, b) => b.score - a.score);
+    return hasFilters ? filterWaveCandidates(candidates, settings) : candidates;
+  }
+
+  const usedNative = pool.size < 8;
+  if (usedNative) await addNativeCandidates();
+  let ranked = await rankCandidates();
+  if (settings.language && ranked.length < 6 && !usedNative && seeds.length) {
+    await addNativeCandidates();
+    ranked = await rankCandidates();
+  }
   const tracks = [];
   const artistCounts = new Map();
   while (ranked.length && tracks.length < 24) {
@@ -172,7 +208,7 @@ async function buildWave(previous = [], mode = "personal") {
     artistCounts.set(lead(track), (artistCounts.get(lead(track)) || 0) + 1);
     tracks.push(track);
   }
-  const fromLibrary = !tracks.length && likedTracks.length > 0;
+  const fromLibrary = !hasFilters && !tracks.length && likedTracks.length > 0;
   if (fromLibrary) {
     const saved = new Map();
     for (const track of likedTracks) {
@@ -188,7 +224,7 @@ async function buildWave(previous = [], mode = "personal") {
   if (!tracks.length) {
     throw new Error(results.length && results.every((result) => result.status === "rejected")
       ? "Поиск Spotify недоступен. Попробуй обновить подборку позже."
-      : "Для этой волны не нашлось доступных треков.");
+      : hasFilters ? "Под эти настройки не нашлось треков. Попробуй изменить настроение или язык." : "Для этой волны не нашлось доступных треков.");
   }
   const sourceNames = ["история", "любимые треки", "топ-треки", "топ-исполнители"];
   const sources = [recent, liked, top, topArtists];
@@ -487,6 +523,7 @@ function WavePage() {
   const [playing, setPlaying] = useState(false);
   const [notice, setNotice] = useState("");
   const [mode, setMode] = useState("personal");
+  const [settings, setSettings] = useState(loadWaveSettings);
   const mounted = useRef(false);
   const page = useRef(null);
   const lyricBox = useRef(null);
@@ -509,11 +546,11 @@ function WavePage() {
     }
   }, [lyric]);
 
-  async function refresh(nextMode = "personal", autoPlay = false) {
+  async function refresh(nextMode = "personal", autoPlay = false, nextSettings = settings) {
     setLoading(true);
     setNotice("");
     try {
-      const result = await buildWave(mix.tracks, nextMode);
+      const result = await buildWave(mix.tracks, nextMode, nextSettings);
       if (mounted.current) {
         setMix(result);
         setMode(nextMode);
@@ -531,6 +568,25 @@ function WavePage() {
     void refresh();
     return () => { mounted.current = false; };
   }, []);
+
+  function changeSetting(key, value) {
+    const next = { ...settings, [key]: value };
+    setSettings(next);
+    setMix({ tracks: [], summary: "" });
+    try {
+      localStorage.setItem(waveSettingsKey, JSON.stringify(next));
+    } catch {
+      // Settings still apply during this session.
+    }
+    void refresh(mode, false, next);
+  }
+
+  function settingSelect(label, key, options) {
+    return h("label", { className: "wave-setting" }, label,
+      h("select", { value: settings[key], disabled: loading || playing,
+        onChange: (event) => changeSetting(key, event.target.value) },
+      Object.entries(options).map(([value, name]) => h("option", { key: value, value }, name))));
+  }
 
   async function play(track, rest = []) {
     setPlaying(true);
@@ -579,6 +635,9 @@ function WavePage() {
           : artwork.length ? h(WaveCover, { key: artwork.join("|"), urls: artwork, large: true })
           : lyric.message ? h("p", { className: "wave-lyric wave-lyric-message" }, lyric.message) : null)),
 
+    h("div", { className: "wave-settings", role: "group", "aria-label": "Настройки волны" },
+      settingSelect("Настроение", "mood", waveMoods),
+      settingSelect("Язык песни", "language", waveLanguages)),
     h("div", { className: "wave-status", role: "status" },
       loading ? "Подбираю музыку…" : notice || mix.summary),
     mix.tracks.length ? h("section", { "aria-label": "Подборка" },
@@ -618,6 +677,10 @@ const waveStyles = `
 .moya-volna .wave-actions{display:flex;gap:12px;flex-wrap:wrap}
 .moya-volna .wave-actions button{border:1px solid color-mix(in srgb,var(--wave-cover-color) 36%,white);border-radius:999px;background-color:color-mix(in srgb,var(--wave-cover-color) 22%,var(--wave-ink));padding:10px 18px;font-weight:700;transition:background-color .65s,border-color .65s}
 .moya-volna .wave-actions .wave-start{color:#15111a;background-color:color-mix(in srgb,var(--wave-cover-color) 40%,white)}
+.moya-volna .wave-settings{display:flex;flex-wrap:wrap;gap:12px 22px;margin-top:22px}
+.moya-volna .wave-setting{display:flex;align-items:center;gap:10px;font-size:.92em;color:#e3d6fa}
+.moya-volna .wave-setting select{color-scheme:dark;font:inherit;color:inherit;background:#211a30;border:1px solid #786788;border-radius:8px;padding:7px 10px}
+.moya-volna .wave-setting select:focus-visible{outline:2px solid #f4c5d5;outline-offset:3px}
 .moya-volna .wave-status{min-height:26px;margin-top:18px;color:#e3d6fa}
 .moya-volna .wave-list{margin:0;padding:0;list-style:none}
 .moya-volna .wave-row{width:100%;display:grid;grid-template-columns:48px minmax(0,1.4fr) minmax(0,1fr) auto;align-items:center;gap:14px;text-align:left;background:transparent;border:0;border-bottom:1px solid #3c3250;padding:9px 5px}

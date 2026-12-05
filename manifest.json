@@ -4,5 +4,8 @@
   "active-icon": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M2 12h3l3-6 4 12 4-12 3 6h3' fill='none' stroke='currentColor' stroke-width='3' stroke-linejoin='round' stroke-linecap='round'/></svg>",
   "subfiles_extension": [
     "learning.js"
+  ],
+  "subfiles": [
+    "filters.js"
   ]
 }
