@@ -5,15 +5,56 @@ const waveTrackKey = (track) => {
   return clean(track.artists?.[0]?.name) + "|" + clean(track.name);
 };
 
+function waveArtistId(artist) {
+  return artist?.id || artist?.uri?.split(":")[2];
+}
+
+function normalizeWaveTrack(track) {
+  const artists = track.artists?.items || track.artists || [];
+  const album = track.album || track.albumOfTrack;
+  return {
+    ...track,
+    artists: artists.map((artist) => ({
+      id: waveArtistId(artist),
+      name: artist.name || artist.profile?.name
+    })),
+    album: { images: album?.images || album?.coverArt?.sources || [] },
+    duration_ms: track.duration_ms ?? track.duration?.milliseconds ?? track.duration?.totalMilliseconds ?? track.trackDuration?.totalMilliseconds,
+    is_playable: track.is_playable ?? track.isPlayable ?? track.playability?.playable
+  };
+}
+
+async function nativeWaveArtistTracks(artist) {
+  const graph = Spicetify.GraphQL;
+  if (!graph?.Request) return [];
+  const definition = graph.Definitions?.queryArtistOverview || {
+    name: "queryArtistOverview",
+    operation: "query",
+    sha256Hash: "eafb1620d783ece118e72fbfede2b0064483e029d3c1aafafa1c2de0e25a89e7",
+    value: null
+  };
+  const response = await graph.Request(definition, {
+    uri: "spotify:artist:" + artist.id,
+    locale: Spicetify.Locale?.getLocale?.() || "en",
+    includePrerelease: false
+  });
+  const items = response?.data?.artistUnion?.discography?.topTracks?.items;
+  if (!Array.isArray(items)) return [];
+  return items.map(({ track }) => track).filter(waveTrack).map((track) => {
+    const normalized = normalizeWaveTrack(track);
+    if (!normalized.artists.length) normalized.artists = [artist];
+    return normalized;
+  });
+}
+
 async function latestWaveLikes() {
   const library = Spicetify.Platform?.LibraryAPI;
   if (library?.getTracks) {
     try {
       const result = await library.getTracks({ offset: 0, limit: 100, sort: { field: "ADDED_AT", order: "DESC" } });
-      if (Array.isArray(result?.items)) return result.items.slice(0, 100).map((track) => ({
-        ...track,
-        artists: (track.artists || []).map((artist) => ({ ...artist, id: artist.id || artist.uri?.split(":")[2] }))
-      }));
+      if (Array.isArray(result?.items) && (result.items.length || result.totalLength === 0)) {
+        return result.items.slice(0, 100).filter(waveTrack).map(normalizeWaveTrack);
+      }
     } catch {
       // Older client versions can use the paginated Spotify API instead.
     }
@@ -26,7 +67,7 @@ async function latestWaveLikes() {
     const second = await waveApi("me/tracks?limit=50&offset=50");
     entries = entries.concat(second.items.slice(0, 50));
   }
-  return entries.map((entry) => entry.track);
+  return entries.map((entry) => entry.track).filter(waveTrack).map(normalizeWaveTrack);
 }
 
 async function buildWave(previous = [], mode = "personal") {
@@ -40,7 +81,8 @@ async function buildWave(previous = [], mode = "personal") {
     likedOnly ? null : waveApi("me/top/tracks?time_range=short_term&limit=30"),
     likedOnly ? null : waveApi("me/top/artists?time_range=short_term&limit=20")
   ]);
-  if (likedOnly && !liked.value?.some(waveTrack)) {
+  const likedTracks = liked.value || [];
+  if (likedOnly && !likedTracks.length) {
     throw new Error(liked.status === "rejected"
       ? "Spotify не дал доступ к любимым трекам. Попробуй ещё раз."
       : "Для этой волны добавь хотя бы один трек в «Любимые треки».");
@@ -50,7 +92,7 @@ async function buildWave(previous = [], mode = "personal") {
   }
 
   const signals = [
-    { tracks: liked.value || [], weight: 5 },
+    { tracks: likedTracks, weight: 5 },
     { tracks: recent.value?.items?.map((entry) => entry.track) || [], weight: 5 },
     { tracks: top.value?.items || [], weight: 3 }
   ];
@@ -79,11 +121,11 @@ async function buildWave(previous = [], mode = "personal") {
     .map((artist) => ({ ...artist, score: artist.score * (1 + 0.75 * artistBias(artist.id)) }))
     .sort((a, b) => b.score - a.score)
     .slice(0, 7);
-  if (!seeds.length) throw new Error("Послушай несколько треков или добавь музыку в «Любимые треки», затем обнови подборку.");
+  if (!seeds.length && !likedTracks.length) throw new Error("Послушай несколько треков или добавь музыку в «Любимые треки», затем обнови подборку.");
 
   const queries = seeds.map((artist) => ({
-    filter: "artist:" + artist.name.replace(/"/g, ""),
-    artistId: artist.id,
+    filter: 'artist:"' + artist.name.replace(/"/g, "") + '"',
+    artist,
     reason: "Из каталога " + artist.name,
     weight: 2 + artist.score / seeds[0].score
   }));
@@ -93,25 +135,27 @@ async function buildWave(previous = [], mode = "personal") {
 
   const pool = new Map();
   const previousKeys = new Set(previous.map(waveTrackKey));
+  function scoreCandidate(track, rank, query) {
+    if (!waveTrack(track) || track.is_playable === false || track.restrictions?.reason) return;
+    if (query.artist && !track.artists?.some((artist) => artist.id === query.artist.id)) return;
+    const key = waveTrackKey(track);
+    if (known.has(track.uri) || known.has(key) || feedback?.skipped.has(track.uri)) return;
+    const preference = artistBias(track.artists?.[0]?.id) * 2;
+    const repetitionPenalty = previousKeys.has(key) ? 2 : 0;
+    const score = query.weight + preference + 1 / (1 + rank / 4) + Math.random() * 0.9 - repetitionPenalty;
+    if (!pool.has(key) || pool.get(key).score < score) pool.set(key, { ...track, score, reason: query.reason });
+  }
+
   const results = await Promise.allSettled(queries.map(async (query) => {
     const data = await waveApi("search?type=track&limit=10&q=" + encodeURIComponent(query.filter));
-    return data.tracks?.items || [];
+    if (!Array.isArray(data?.tracks?.items)) throw new Error("Invalid Spotify search response");
+    data.tracks.items.forEach((track, rank) => scoreCandidate(track, rank, query));
   }));
-  results.forEach((result, index) => {
-    const query = queries[index];
-    result.value?.forEach((track, rank) => {
-      if (!waveTrack(track) || track.is_playable === false || track.restrictions?.reason) return;
-      if (query.artistId && !track.artists?.some((artist) => artist.id === query.artistId)) return;
-      const key = waveTrackKey(track);
-      if (known.has(track.uri) || known.has(key) || feedback?.skipped.has(track.uri)) return;
-      const preference = artistBias(track.artists?.[0]?.id) * 2;
-      const repetitionPenalty = previousKeys.has(key) ? 2 : 0;
-      const score = query.weight + preference + 1 / (1 + rank / 4) + Math.random() * 0.9 - repetitionPenalty;
-      if (!pool.has(key) || pool.get(key).score < score) pool.set(key, { ...track, score, reason: query.reason });
-    });
-  });
-  if (results.every((result) => result.status === "rejected")) {
-    throw new Error("Поиск Spotify недоступен. Попробуй обновить подборку позже.");
+  if (pool.size < 8) {
+    await Promise.allSettled(queries.filter((query) => query.artist).map(async (query) => {
+      const tracks = await nativeWaveArtistTracks(query.artist);
+      tracks.forEach((track, rank) => scoreCandidate(track, rank, query));
+    }));
   }
 
   const ranked = [...pool.values()].sort((a, b) => b.score - a.score);
@@ -128,10 +172,31 @@ async function buildWave(previous = [], mode = "personal") {
     artistCounts.set(lead(track), (artistCounts.get(lead(track)) || 0) + 1);
     tracks.push(track);
   }
-  if (!tracks.length) throw new Error("Не нашлось новых треков по текущей истории. Послушай других исполнителей и обнови подборку.");
+  const fromLibrary = !tracks.length && likedTracks.length > 0;
+  if (fromLibrary) {
+    const saved = new Map();
+    for (const track of likedTracks) {
+      if (track.is_playable === false || feedback?.skipped.has(track.uri)) continue;
+      const key = waveTrackKey(track);
+      if (!saved.has(key)) saved.set(key, { ...track, reason: "Из любимых треков" });
+    }
+    tracks.push(...[...saved.values()].sort((a, b) => {
+      const priority = (track) => artistBias(track.artists[0]?.id) - (previousKeys.has(waveTrackKey(track)) ? 1 : 0);
+      return priority(b) - priority(a);
+    }).slice(0, 24));
+  }
+  if (!tracks.length) {
+    throw new Error(results.length && results.every((result) => result.status === "rejected")
+      ? "Поиск Spotify недоступен. Попробуй обновить подборку позже."
+      : "Для этой волны не нашлось доступных треков.");
+  }
   const sourceNames = ["история", "любимые треки", "топ-треки", "топ-исполнители"];
   const sources = [recent, liked, top, topArtists];
-  return { tracks, missing: sourceNames.filter((_, index) => sources[index].status === "rejected") };
+  const missing = sourceNames.filter((_, index) => sources[index].status === "rejected");
+  let summary = likedOnly || fromLibrary ? "Учтено любимых треков: " + likedTracks.length + "." : "";
+  if (fromLibrary) summary += " В подборке треки из медиатеки. Новых вариантов в каталоге не нашлось.";
+  if (missing.length) summary += (summary ? " " : "") + "Недоступные источники — " + missing.join(", ") + ".";
+  return { tracks, summary };
 }
 
 function waveArtworkColor(item) {
@@ -324,7 +389,7 @@ function useWaveVisual(header) {
 
 function WavePage() {
   const { createElement: h, useEffect, useRef, useState } = Spicetify.React;
-  const [mix, setMix] = useState({ tracks: [], missing: [] });
+  const [mix, setMix] = useState({ tracks: [], summary: "" });
   const [loading, setLoading] = useState(true);
   const [playing, setPlaying] = useState(false);
   const [notice, setNotice] = useState("");
@@ -389,7 +454,7 @@ function WavePage() {
         h("h2", null, title || "Сейчас ничего не играет"),
         lyric ? h("p", { className: "wave-lyric" }, lyric) : null)),
     h("div", { className: "wave-status", role: "status" },
-      loading ? "Подбираю музыку…" : notice || (mix.missing.length ? "Недоступные источники — " + mix.missing.join(", ") + "." : "")),
+      loading ? "Подбираю музыку…" : notice || mix.summary),
     mix.tracks.length ? h("section", { "aria-label": "Подборка" },
       h("ol", { className: "wave-list" }, mix.tracks.map((track) => {
         const cover = track.album?.images?.at(-1)?.url;
