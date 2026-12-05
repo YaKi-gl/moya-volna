@@ -70,7 +70,8 @@ async function latestWaveLikes() {
   return entries.map((entry) => entry.track).filter(waveTrack).map(normalizeWaveTrack);
 }
 
-const waveMoods = { "": "Любое", sad: "Грустное", positive: "Позитивное", road: "В дороге", work: "Работаю" };
+const waveMoods = { "": "Любое", sad: "Грустное", positive: "Весёлое", calm: "Спокойное", energetic: "Драйвовое" };
+const waveActivities = { "": "Любое занятие", road: "В дороге", workout: "Тренируюсь", gaming: "Играю", sleep: "Засыпаю", chill: "Чилю" };
 const waveLanguages = { "": "Любой", foreign: "Иностранный", russian: "Русский", instrumental: "Без слов" };
 const waveSettingsKey = "moya-volna:settings:v1";
 
@@ -79,15 +80,16 @@ function loadWaveSettings() {
     const saved = JSON.parse(localStorage.getItem(waveSettingsKey) || "{}");
     return {
       mood: Object.hasOwn(waveMoods, saved?.mood) ? saved.mood : "",
+      activity: Object.hasOwn(waveActivities, saved?.activity) ? saved.activity : saved?.mood === "road" ? "road" : "",
       language: Object.hasOwn(waveLanguages, saved?.language) ? saved.language : ""
     };
   } catch {
-    return { mood: "", language: "" };
+    return { mood: "", activity: "", language: "" };
   }
 }
 
 async function buildWave(previous = [], mode = "personal", settings = {}) {
-  const hasFilters = Boolean(settings.mood || settings.language);
+  const hasFilters = Boolean(settings.mood || settings.activity || settings.language);
   const presetQueries = hasFilters ? waveFilterQueries(settings) : [];
   const feedback = globalThis.moyaVolnaLearning?.profile();
   const affinity = (id) => feedback?.artists.get(id) || 0;
@@ -163,11 +165,14 @@ async function buildWave(previous = [], mode = "personal", settings = {}) {
     const repetitionPenalty = previousKeys.has(key) ? 2 : 0;
     const score = query.weight + preference + 1 / (1 + rank / 4) + Math.random() * 0.9 - repetitionPenalty;
     const previousCandidate = pool.get(key);
-    const waveMoodMatch = query.mood || previousCandidate?.waveMoodMatch;
+    const matches = {
+      waveMoodMatch: query.mood || previousCandidate?.waveMoodMatch,
+      waveActivityMatch: query.activity || previousCandidate?.waveActivityMatch
+    };
     if (!previousCandidate || previousCandidate.score < score) {
-      pool.set(key, { ...track, score, reason: query.reason, waveMoodMatch });
-    } else if (waveMoodMatch) {
-      previousCandidate.waveMoodMatch = waveMoodMatch;
+      pool.set(key, { ...track, score, reason: query.reason, ...matches });
+    } else {
+      Object.assign(previousCandidate, matches);
     }
   }
 
@@ -224,7 +229,7 @@ async function buildWave(previous = [], mode = "personal", settings = {}) {
   if (!tracks.length) {
     throw new Error(results.length && results.every((result) => result.status === "rejected")
       ? "Поиск Spotify недоступен. Попробуй обновить подборку позже."
-      : hasFilters ? "Под эти настройки не нашлось треков. Попробуй изменить настроение или язык." : "Для этой волны не нашлось доступных треков.");
+      : hasFilters ? "Под эти настройки не нашлось треков. Попробуй изменить настроение, занятие или язык." : "Для этой волны не нашлось доступных треков.");
   }
   const sourceNames = ["история", "любимые треки", "топ-треки", "топ-исполнители"];
   const sources = [recent, liked, top, topArtists];
@@ -637,6 +642,7 @@ function WavePage() {
 
     h("div", { className: "wave-settings", role: "group", "aria-label": "Настройки волны" },
       settingSelect("Настроение", "mood", waveMoods),
+      settingSelect("Для чего", "activity", waveActivities),
       settingSelect("Язык песни", "language", waveLanguages)),
     h("div", { className: "wave-status", role: "status" },
       loading ? "Подбираю музыку…" : notice || mix.summary),

@@ -1,13 +1,17 @@
 // Search hints and evidence-based post-filtering for optional discovery filters.
-// Settings are plain values: { mood: "sad" | "positive" | "road" | "work",
-// language: "foreign" | "russian" | "instrumental" }.
-
 const waveFilterHintMap = {
   mood: {
-    sad: { filter: "melancholy", reason: "По настроению: грустное", weight: 2.4, mood: "sad" },
-    positive: { filter: "happy", reason: "По настроению: позитивное", weight: 2.4, mood: "positive" },
-    road: { filter: "driving", reason: "Для дороги", weight: 2.4, mood: "road" },
-    work: { filter: "focus", reason: "Для работы", weight: 2.4, mood: "work" }
+    sad: { filter: "melancholy", genre: "acoustic", reason: "Грустное настроение" },
+    positive: { filter: "happy", genre: "dance pop", reason: "Весёлое настроение" },
+    calm: { filter: "calm", genre: "ambient", reason: "Спокойное настроение" },
+    energetic: { filter: "high energy", genre: "electro house", reason: "Драйвовое настроение" }
+  },
+  activity: {
+    road: { filter: "driving", genre: "classic rock", reason: "В дорогу" },
+    workout: { filter: "workout", genre: "hardstyle", reason: "Для тренировки" },
+    gaming: { filter: "gaming soundtrack", genre: "synthwave", reason: "Для игры" },
+    sleep: { filter: "sleep", genre: "ambient piano", reason: "Для сна" },
+    chill: { filter: "chill", genre: "lo-fi beats", reason: "Для отдыха" }
   },
   language: {
     foreign: { filter: "English", reason: "Иностранная музыка", weight: 2.1 },
@@ -19,11 +23,22 @@ const waveFilterHintMap = {
 function waveFilterQueries(settings = {}) {
   const queries = [];
   const mood = waveFilterHintMap.mood[settings.mood];
+  const activity = waveFilterHintMap.activity[settings.activity];
   const language = waveFilterHintMap.language[settings.language];
-  if (mood) {
-    queries.push({ ...mood });
-    const genre = { sad: "acoustic", positive: "dance pop", road: "classic rock", work: "ambient" }[settings.mood];
-    queries.push({ ...mood, filter: 'genre:"' + genre + '"' });
+  for (const [axis, preset] of [["mood", mood], ["activity", activity]]) {
+    if (!preset) continue;
+    const match = { [axis]: settings[axis], reason: preset.reason, weight: 2.4 };
+    queries.push({ ...match, filter: preset.filter });
+    queries.push({ ...match, filter: 'genre:"' + preset.genre + '"' });
+  }
+  if (mood && activity) {
+    queries.push({
+      filter: mood.filter + ' genre:"' + activity.genre + '"',
+      reason: mood.reason + " / " + activity.reason.toLowerCase(),
+      weight: 2.6,
+      mood: settings.mood,
+      activity: settings.activity
+    });
   }
   if (language) queries.push({ ...language });
   return queries;
@@ -89,10 +104,17 @@ function waveFilterLanguageFromLyrics(text) {
 }
 
 const waveMoodWords = {
-  sad: /(?:^|[^\p{L}])(sad|lonely|blue|heartbreak|goodbye|cry|pain|grief|тоска|груст|печаль|один|расстав|слез|боль|любовь)/iu,
-  positive: /(?:^|[^\p{L}])(happy|joy|smile|sunshine|dance|party|good|хорош|счаст|радост|улыб|танц|лето)/iu,
-  road: /(?:^|[^\p{L}])(road|drive|driving|highway|journey|travel|car|дорог|путь|еду|машин|ветер|путешеств)/iu,
-  work: /(?:^|[^\p{L}])(focus|study|work|concentrat|ambient|instrumental|читал|работ|учеб|сосредоточ|инструментал|эмбиент)/iu
+  sad: /(?:^|[^\p{L}])(sad|lonely|melanchol|heartbreak|goodbye|тоск|груст|печаль|расстав|слез)/iu,
+  positive: /(?:^|[^\p{L}])(happy|joy|smile|sunshine|счаст|радост|улыб|весел|весёл)/iu,
+  calm: /(?:^|[^\p{L}])(calm|quiet|soft|peaceful|тих|нежн|спокой)/iu,
+  energetic: /(?:^|[^\p{L}])(high energy|upbeat|rush|power|энерг|драйв|скорост)/iu
+};
+const waveActivityWords = {
+  road: /(?:^|[^\p{L}])(road|drive|driving|highway|journey|travel|дорог|путь|еду|машин)/iu,
+  workout: /(?:^|[^\p{L}])(workout|training|fitness|gym|тренир|трениров|разминк)/iu,
+  gaming: /(?:^|[^\p{L}])(gaming|game|soundtrack|arcade|boss battle|игр|саундтрек)/iu,
+  sleep: /(?:^|[^\p{L}])(sleep|lullaby|bedtime|dream|колыбель|сон|засып)/iu,
+  chill: /(?:^|[^\p{L}])(chill|relax|lo-fi|slow|расслаб|отдых|чил)/iu
 };
 
 async function filterWaveCandidates(ranked, settings = {}) {
@@ -135,18 +157,15 @@ async function filterWaveCandidates(ranked, settings = {}) {
     });
   }
 
-  const mood = settings.mood;
-  if (waveMoodWords[mood]) {
-    candidates = candidates.map((item, index) => {
-      const matchedQuery = item.track.waveMoodMatch === mood;
-      const lexical = waveMoodWords[mood].test(item.text);
-      const score = (Number(item.track.score) || 0) + (matchedQuery ? 1.5 : 0) + (lexical ? 0.6 : 0) - index * 0.0001;
-      return { ...item, score, matchedQuery, lexical };
-    }).sort((a, b) => b.score - a.score);
-  }
-  return candidates.map((item) => {
-    const { score, matchedQuery, lexical, ...result } = item;
-    if (Number.isFinite(score)) result.track = { ...result.track, score };
-    return result.track;
-  });
+  const mood = waveMoodWords[settings.mood];
+  const activity = waveActivityWords[settings.activity];
+  if (!mood && !activity) return candidates.map(({ track }) => track);
+
+  return candidates.map(({ track, text }) => {
+    const moodMatch = mood && track.waveMoodMatch === settings.mood;
+    const activityMatch = activity && track.waveActivityMatch === settings.activity;
+    const bonus = (moodMatch ? 1.5 : 0) + (activityMatch ? 1.5 : 0)
+      + (mood?.test(text) ? 0.6 : 0) + (activity?.test(text) ? 0.6 : 0);
+    return { ...track, score: (Number(track.score) || 0) + bonus };
+  }).sort((a, b) => b.score - a.score);
 }
