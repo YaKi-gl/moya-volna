@@ -199,15 +199,25 @@ async function buildWave(previous = [], mode = "personal") {
   return { tracks, summary };
 }
 
-function waveArtworkColor(item) {
-  const artwork = item?.metadata?.image_url || item?.metadata?.image_xlarge_url;
-  if (!artwork) return Promise.resolve(null);
-  const spotifyImage = /^spotify:image:([a-f0-9]+)$/i.exec(artwork);
-  const url = spotifyImage ? "https://i.scdn.co/image/" + spotifyImage[1] : artwork;
-  if (!/^https:\/\/(?:i\.scdn\.co|image-cdn(?:-[a-z0-9]+)?\.spotifycdn\.com)\//i.test(url)) {
-    return Promise.resolve(null);
+function waveArtworkUrl(item) {
+  const sources = [
+    item?.metadata?.image_xlarge_url,
+    item?.metadata?.image_large_url,
+    item?.metadata?.image_url,
+    item?.images?.[0]?.url,
+    item?.album?.images?.[0]?.url
+  ];
+  for (const artwork of sources) {
+    if (typeof artwork !== "string") continue;
+    const spotifyImage = /^spotify:image:([a-f0-9]+)$/i.exec(artwork);
+    const url = spotifyImage ? "https://i.scdn.co/image/" + spotifyImage[1] : artwork;
+    if (/^https:\/\/(?:i\.scdn\.co|image-cdn(?:-[a-z0-9]+)?\.spotifycdn\.com)\//i.test(url)) return url;
   }
+  return null;
+}
 
+function waveArtworkColor(url) {
+  if (!url) return Promise.resolve(null);
   return new Promise((resolve) => {
     const image = new Image();
     image.crossOrigin = "anonymous";
@@ -311,6 +321,7 @@ function useWaveVisual(page) {
   const [color, setColor] = useState(null);
   const [title, setTitle] = useState("");
   const [lyric, setLyric] = useState({ line: null, index: -1, message: "" });
+  const [artwork, setArtwork] = useState(null);
 
   useEffect(() => {
     const player = Spicetify.Player;
@@ -333,7 +344,7 @@ function useWaveVisual(page) {
       const position = player.getProgress();
       if (!Number.isFinite(position)) return;
       const line = latestAt(lines, position);
-      if (!line?.segments.length) {
+      if (!line?.segments.length || /^[♪♫♩♬\s·…-]+$/u.test(line.words)) {
         showLyric("♪");
         return;
       }
@@ -365,11 +376,20 @@ function useWaveVisual(page) {
       const current = ++request;
       syncGlow();
       setTitle(uri ? item.name || item.metadata?.title || "Текущий трек" : "");
+      const playerArtwork = waveArtworkUrl(item);
+      setArtwork(playerArtwork);
       showLyric(waveTrack(item) ? "Загружаю текст…" : "");
       if (!uri) {
         setColor(null);
         return;
       }
+
+      const artworkPromise = playerArtwork || !waveTrack(item)
+        ? Promise.resolve(playerArtwork)
+        : waveApi("tracks/" + uri.split(":")[2]).then(waveArtworkUrl).catch(() => null);
+      void artworkPromise.then((url) => {
+        if (current === request && url) setArtwork(url);
+      });
 
       void (async () => {
         let next;
@@ -381,7 +401,7 @@ function useWaveVisual(page) {
           // Fall back to the cover image.
         }
         if (current !== request) return;
-        next ||= await waveArtworkColor(item);
+        next ||= await waveArtworkColor(await artworkPromise);
         if (current !== request) return;
         const hash = [...uri].reduce((value, char) => (Math.imul(value, 31) + char.charCodeAt(0)) >>> 0, 0);
         setColor(next || "hsl(" + hash % 360 + " 52% 56%)");
@@ -424,7 +444,7 @@ function useWaveVisual(page) {
     };
   }, [page]);
 
-  return { color, title, lyric };
+  return { color, title, lyric, artwork };
 }
 
 function WavePage() {
@@ -438,7 +458,10 @@ function WavePage() {
   const page = useRef(null);
   const lyricBox = useRef(null);
   const activeWord = useRef(null);
-  const { color, title, lyric } = useWaveVisual(page);
+  const { color, title, lyric, artwork } = useWaveVisual(page);
+  const [failedArtwork, setFailedArtwork] = useState(null);
+  const hasLyric = Boolean(lyric.line && lyric.index >= 0);
+  const showArtwork = Boolean(artwork && artwork !== failedArtwork);
 
   useEffect(() => {
     const box = lyricBox.current;
@@ -509,16 +532,18 @@ function WavePage() {
             onClick: () => refresh(mode === "liked" ? "personal" : "liked") }, "По любимым"))),
       h("section", { className: "wave-now", "aria-label": "Сейчас играет" },
         h("h2", null, title || "Сейчас ничего не играет"),
-        h("p", { className: "wave-lyric", ref: lyricBox, "aria-label": lyric.line?.words || undefined },
-          lyric.line ? h("span", { key: lyric.line.at, "aria-hidden": true },
+        hasLyric ? h("p", { className: "wave-lyric", ref: lyricBox, "aria-label": lyric.line.words },
+          h("span", { key: lyric.line.at, "aria-hidden": true },
             lyric.line.segments.map((word) => h(Spicetify.React.Fragment, { key: word.index },
               word.index ? " " : "",
               h("span", {
                 className: "wave-word",
                 "data-state": word.index === lyric.index ? "active" : word.index < lyric.index ? "shown" : "pending",
                 ref: word.index === lyric.index ? activeWord : undefined
-              }, word.text))))
-            : lyric.message))),
+              }, word.text)))))
+          : showArtwork ? h("img", { key: artwork, className: "wave-now-cover", src: artwork, alt: "Обложка текущего трека",
+            onError: () => setFailedArtwork(artwork) })
+          : lyric.message ? h("p", { className: "wave-lyric wave-lyric-message" }, lyric.message) : null)),
 
     h("div", { className: "wave-status", role: "status" },
       loading ? "Подбираю музыку…" : notice || mix.summary),
@@ -544,6 +569,9 @@ const waveStyles = `
 .moya-volna .wave-now{min-width:0;min-height:0;block-size:150px;display:grid;grid-template-rows:auto minmax(0,1fr);align-content:center;align-self:center;gap:8px;border-inline-start:1px solid #ffffff36;padding-inline-start:clamp(16px,3vw,34px)}
 .moya-volna .wave-now h2{color:#fff;font-size:clamp(17px,2.4vw,25px);line-height:1.2;margin:0;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .moya-volna .wave-lyric{position:relative;overflow:hidden;min-height:0;color:#fff;font-size:clamp(17px,2.6vw,32px);font-weight:700;line-height:1.26;margin:0;overflow-wrap:anywhere}
+.moya-volna .wave-now-cover{display:block;block-size:100%;max-block-size:132px;inline-size:auto;max-inline-size:100%;aspect-ratio:1;object-fit:contain;justify-self:start;align-self:start;border-radius:8px;animation:wave-cover-in 180ms ease-out both}
+.moya-volna .wave-lyric-message{color:#e3d6fa;font-size:.95em;font-weight:600}
+@keyframes wave-cover-in{from{opacity:0}to{opacity:1}}
 .moya-volna .wave-word{display:inline-block;max-inline-size:100%;opacity:.82}
 .moya-volna .wave-word[data-state="pending"]{opacity:0}
 .moya-volna .wave-word[data-state="active"]{opacity:1;text-shadow:0 0 15px color-mix(in srgb,var(--wave-cover-color) 65%,white);animation:wave-word-in 155ms cubic-bezier(.16,1,.3,1) both}
@@ -563,7 +591,7 @@ const waveStyles = `
 .moya-volna .wave-track>*{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .moya-volna .wave-track span,.moya-volna .wave-reason{font-size:.875em;color:#d0bfe7}
 .moya-volna .wave-play{color:#f4c5d5;margin-right:8px}
-@media(prefers-reduced-motion:reduce){.moya-volna,.moya-volna .wave-header,.moya-volna .wave-actions button{transition:none}.moya-volna .wave-word[data-state]{opacity:1;animation:none;text-shadow:none}}
+@media(prefers-reduced-motion:reduce){.moya-volna,.moya-volna .wave-header,.moya-volna .wave-actions button{transition:none}.moya-volna .wave-word[data-state]{opacity:1;animation:none;text-shadow:none}.moya-volna .wave-now-cover{animation:none}}
 @container(max-width:560px){.moya-volna .wave-header{block-size:330px;grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);gap:16px}.moya-volna .wave-now{block-size:100%;box-sizing:border-box;border-inline-start:0;border-top:1px solid #ffffff36;padding:13px 0 0}.moya-volna .wave-reason{display:none}.moya-volna .wave-row{grid-template-columns:48px minmax(0,1fr) auto}}
 `;
 
