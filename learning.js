@@ -25,7 +25,7 @@
     active.recorded = true;
   }
 
-  function start(uri) {
+  function finish() {
     if (active && !active.recorded && (active.heard > 0 || (active.samples === 0 && active.wasPlaying))) {
       const isEarly = active.heard <= Math.min(12000, active.duration * 0.18);
       const nearEnd = active.position >= active.duration * 0.9;
@@ -33,6 +33,11 @@
         record(active.heard <= 5000 ? -1 : -0.55);
       }
     }
+    active = undefined;
+  }
+
+  function start(uri) {
+    finish();
     const track = pending.get(uri);
     pending.delete(uri);
     active = track ? {
@@ -65,6 +70,10 @@
   }
 
   globalThis.moyaVolnaLearning = {
+    finishCurrent() {
+      sample();
+      finish();
+    },
     prepare(first, rest) {
       pending = new Map([first, ...rest]
         .filter((track) => track.duration_ms > 0)
