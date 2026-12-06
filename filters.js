@@ -127,6 +127,38 @@ const waveActivityWords = {
   chill: /(?:^|[^\p{L}])(chill|relax|lo-fi|slow|расслаб|отдых|чил)/iu
 };
 
+// A small fallback of specific instrumental recordings from Spotify's catalog.
+const waveInstrumentalCatalog = [
+  ["4BDNTFqw9ZGwCTpKctG3lD", "3 Gymnopédies: No. 1", "Erik Satie, Pascal Rogé", 190, "soft"],
+  ["09w3i7W1nE01rG0T25upaG", "3 Gymnopédies: No. 3", "Erik Satie, Pascal Rogé", 154, "soft"],
+  ["4Df5xVNKyGGAUlsD92GVTq", "Gnossienne No. 1", "Erik Satie, Pascal Rogé", 224, "soft"],
+  ["67Onr2pkG1XJ7ne1tUQr9L", "Clair de Lune", "Claude Debussy, Peter Frank", 0, "soft"],
+  ["17i5jLpzndlQhbS4SrTd0B", "Cello Suite No. 1 in G Major: Prélude", "Johann Sebastian Bach, Yo-Yo Ma", 0, "soft"],
+  ["4NsPgRYUdHu2Q5JRNgXYU5", "Sweden", "C418", 215, "game"],
+  ["7GgeD9cQSNnbxwfb7Nu5O7", "Derezzed", "Daft Punk", 104, "fast"],
+  ["2ebrANtyjUzXoYnT4bddc5", "The Four Seasons: Summer III. Presto", "Antonio Vivaldi", 187, "fast"]
+];
+
+function waveInstrumentalFallback(settings, skipped, previousKeys) {
+  const group = ["sleep", "chill", "work"].includes(settings.activity) ? "soft"
+    : settings.activity === "gaming" ? "game"
+    : settings.activity === "workout" ? "fast"
+    : settings.mood === "energetic" ? "fast" : "soft";
+  const safeGroups = group === "game" ? ["game", "fast"] : group === "soft" ? ["soft", "game"] : ["fast"];
+  return waveInstrumentalCatalog
+    .filter((entry) => safeGroups.includes(entry[4]))
+    .map(([id, name, credits, duration, category]) => ({
+      uri: "spotify:track:" + id, name, duration_ms: duration * 1000,
+      artists: credits.split(", ").map((name) => ({ id: name, name })),
+      reason: "Инструментальная подборка", category
+    }))
+    .filter((track) => !skipped?.has(track.uri))
+    .sort((a, b) => {
+      const priority = (track) => Number(track.category === group) * 2 - Number(previousKeys.has(waveTrackKey(track)));
+      return priority(b) - priority(a);
+    });
+}
+
 function waveInstrumentalEvidence(track) {
   return waveFilterMetadataLanguage(track) === "instrumental" || track.is_instrumental === true
     || (Number.isFinite(track.instrumentalness) && track.instrumentalness >= 0.97);

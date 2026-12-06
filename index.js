@@ -256,6 +256,10 @@ async function buildWave(previous = [], mode = "personal", settings = {}) {
       return priority(b) - priority(a);
     }).slice(0, 24));
   }
+  const instrumentalFallback = !tracks.length && settings.language === "instrumental";
+  if (instrumentalFallback) {
+    tracks.push(...waveInstrumentalFallback(settings, feedback?.skipped, previousKeys));
+  }
   if (!tracks.length) {
     const searches = [...results, ...nativeSearchResults];
     throw new Error(!pool.size && searches.length && searches.every((result) => result.status === "rejected")
@@ -268,6 +272,7 @@ async function buildWave(previous = [], mode = "personal", settings = {}) {
   const missing = sourceNames.filter((_, index) => sources[index].status === "rejected");
   let summary = likedOnly || fromLibrary ? "Учтено любимых треков: " + likedTracks.length + "." : "";
   if (fromLibrary) summary += " В подборке треки из медиатеки. Новых вариантов в каталоге не нашлось.";
+  if (instrumentalFallback) summary += (summary ? " " : "") + "Показана запасная инструментальная подборка.";
   if (missing.length) summary += (summary ? " " : "") + "Недоступные источники — " + missing.join(", ") + ".";
   return { tracks, summary };
 }
