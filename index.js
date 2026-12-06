@@ -188,7 +188,8 @@ async function buildWave(previous = [], mode = "personal", settings = {}) {
     const previousCandidate = pool.get(key);
     const matches = {
       waveMoodMatch: query.mood || previousCandidate?.waveMoodMatch,
-      waveActivityMatch: query.activity || previousCandidate?.waveActivityMatch
+      waveActivityMatch: query.activity || previousCandidate?.waveActivityMatch,
+      waveInstrumentalMatch: query.instrumental || previousCandidate?.waveInstrumentalMatch
     };
     if (!previousCandidate || previousCandidate.score < score) {
       pool.set(key, { ...track, score, reason: query.reason, ...matches });
@@ -259,6 +260,7 @@ async function buildWave(previous = [], mode = "personal", settings = {}) {
     const searches = [...results, ...nativeSearchResults];
     throw new Error(!pool.size && searches.length && searches.every((result) => result.status === "rejected")
       ? "Поиск Spotify недоступен. Попробуй обновить подборку позже."
+      : settings.language === "instrumental" ? "Не нашлось треков, для которых Spotify подтверждает отсутствие слов."
       : hasFilters ? "Под эти настройки не нашлось треков. Попробуй изменить настроение, занятие или язык." : "Для этой волны не нашлось доступных треков.");
   }
   const sourceNames = ["история", "любимые треки", "топ-треки", "топ-исполнители"];
@@ -618,9 +620,10 @@ function WavePage() {
 
   function settingSelect(label, key, options) {
     return h("label", { className: "wave-setting" }, label,
-      h("select", { value: settings[key], disabled: loading || playing,
-        onChange: (event) => changeSetting(key, event.target.value) },
-      Object.entries(options).map(([value, name]) => h("option", { key: value, value }, name))));
+      h("span", { className: "wave-select" },
+        h("select", { value: settings[key], disabled: loading || playing,
+          onChange: (event) => changeSetting(key, event.target.value) },
+        Object.entries(options).map(([value, name]) => h("option", { key: value, value }, name)))));
   }
 
   async function play(track, rest = []) {
@@ -715,7 +718,10 @@ const waveStyles = `
 .moya-volna .wave-actions .wave-start{color:#15111a;background-color:color-mix(in srgb,var(--wave-cover-color) 40%,white)}
 .moya-volna .wave-settings{display:flex;flex-wrap:wrap;gap:12px 22px;margin-top:22px}
 .moya-volna .wave-setting{display:flex;align-items:center;gap:10px;font-size:.92em;color:#e3d6fa}
-.moya-volna .wave-setting select{color-scheme:dark;font:inherit;color:inherit;background:#211a30;border:1px solid #786788;border-radius:8px;padding:7px 10px}
+.moya-volna .wave-select{position:relative;display:inline-flex}
+.moya-volna .wave-select::after{content:"";position:absolute;inset-inline-end:15px;top:50%;width:7px;height:7px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-70%) rotate(45deg);pointer-events:none}
+.moya-volna .wave-setting select{appearance:none;color-scheme:dark;font:inherit;color:inherit;background:#211a30;border:1px solid #786788;border-radius:8px;padding:7px 33px 7px 10px}
+@media(forced-colors:active){.moya-volna .wave-select::after{display:none}.moya-volna .wave-setting select{appearance:auto;padding-inline-end:10px}}
 .moya-volna .wave-setting select:focus-visible{outline:2px solid #f4c5d5;outline-offset:3px}
 .moya-volna .wave-status{min-height:26px;margin-top:18px;color:#e3d6fa}
 .moya-volna .wave-list{margin:0;padding:0;list-style:none}

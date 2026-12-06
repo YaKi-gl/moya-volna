@@ -127,28 +127,41 @@ const waveActivityWords = {
   chill: /(?:^|[^\p{L}])(chill|relax|lo-fi|slow|расслаб|отдых|чил)/iu
 };
 
+function waveInstrumentalEvidence(track) {
+  return waveFilterMetadataLanguage(track) === "instrumental" || track.is_instrumental === true
+    || (Number.isFinite(track.instrumentalness) && track.instrumentalness >= 0.97);
+}
+
+function waveInstrumentalPriority(track) {
+  if (waveInstrumentalEvidence(track)) return 3;
+  const title = [track.name, track.album?.name, track.albumOfTrack?.name].filter(Boolean).join(" ");
+  if (/\b(instrumental|karaoke|solo piano|piano solo|piano version|piano cover)\b|инструментал|伴奏/iu.test(title)) return 2;
+  return track.waveInstrumentalMatch ? 1 : 0;
+}
+
 async function filterWaveCandidates(ranked, settings = {}) {
   if (!Array.isArray(ranked) || !ranked.length) return [];
   const language = settings.language;
   const needLyrics = ["foreign", "russian", "instrumental"].includes(language);
-  const results = new Array(ranked.length);
+  const input = language === "instrumental"
+    ? [...ranked].sort((a, b) => waveInstrumentalPriority(b) - waveInstrumentalPriority(a)).slice(0, 40)
+    : ranked;
+  const results = new Array(input.length);
   let nextIndex = 0;
   async function inspectNext() {
-    while (nextIndex < ranked.length) {
+    while (nextIndex < input.length) {
       const index = nextIndex++;
-      const track = ranked[index];
+      const track = input[index];
       const metadata = waveFilterMetadataLanguage(track);
       const title = [track.name, track.album?.name, track.albumOfTrack?.name].filter(Boolean).join(" ");
-      const instrumentalTitle = /\b(instrumental|karaoke|solo piano|piano solo|piano version|piano cover)\b|инструментал|伴奏/iu.test(title);
-      const inspect = needLyrics && metadata !== "instrumental"
-        && (language === "instrumental" ? instrumentalTitle : !metadata);
+      const inspect = needLyrics && (language === "instrumental" || !metadata);
       const evidence = inspect ? await waveFilterText(track.uri) : null;
       const lyrics = evidence?.text || "";
       const vocalLanguage = waveFilterLanguageCode(evidence?.language) || waveFilterLanguageFromLyrics(lyrics);
-      results[index] = { track, metadata, vocalLanguage, instrumentalTitle, text: [title, lyrics].join(" "), lyrics };
+      results[index] = { track, metadata, vocalLanguage, text: [title, lyrics].join(" "), lyrics };
     }
   }
-  await Promise.all(Array.from({ length: Math.min(4, ranked.length) }, inspectNext));
+  await Promise.all(Array.from({ length: Math.min(4, input.length) }, inspectNext));
 
   let candidates = results;
   if (language === "russian" || language === "foreign") {
@@ -159,12 +172,9 @@ async function filterWaveCandidates(ranked, settings = {}) {
     });
   } else if (language === "instrumental") {
     candidates = candidates.filter((item) => {
-      if (item.metadata === "instrumental" || item.vocalLanguage === "instrumental" || item.track?.is_instrumental === true) return true;
-      const hasVocalWords = /\p{L}{2}/u.test(item.lyrics);
-      if (hasVocalWords) return false;
-      // A title tag is useful only when lyrics do not contradict it.
-      if (item.instrumentalTitle) return true;
-      return false;
+      if (/\p{L}/u.test(item.lyrics) || item.vocalLanguage === "russian" || item.vocalLanguage === "foreign") return false;
+      const musicOnly = /[♪♫♩♬]/u.test(item.lyrics) && /^[♪♫♩♬\s…,·–—-]+$/u.test(item.lyrics);
+      return musicOnly || item.vocalLanguage === "instrumental" || waveInstrumentalEvidence(item.track);
     });
   }
 
