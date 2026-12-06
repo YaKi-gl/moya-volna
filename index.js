@@ -536,17 +536,38 @@ function useWaveVisual(page) {
   return { color, title, lyric, artwork };
 }
 
+async function waitForWaveTrack(uri) {
+  const player = Spicetify.Player;
+  const matches = () => {
+    const item = player.data?.item;
+    return (item?.uri === uri || item?.linked_from?.uri === uri) && player.isPlaying?.() !== false;
+  };
+  if (matches()) return true;
+
+  return new Promise((resolve) => {
+    const timer = setInterval(() => {
+      if (matches()) finish(true);
+    }, 100);
+    const timeout = setTimeout(() => finish(matches()), 2400);
+    function finish(playing) {
+      clearInterval(timer);
+      clearTimeout(timeout);
+      resolve(playing);
+    }
+  });
+}
+
 async function playWaveContext(track, rest) {
   const player = Spicetify.Platform?.PlayerAPI;
-  if (!rest.length || !player?.play) return false;
+  if (!player?.play) return false;
 
   try {
     await player.play(
       { uri: track.uri, pages: [{ items: [track, ...rest].map(({ uri }) => ({ uri })) }] },
       { featureIdentifier: "unknown" },
-      { shuffle: false, skipTo: { uri: track.uri, index: 0 } }
+      { shuffle: false, alwaysPlaySomething: false, skipTo: { uri: track.uri, index: 0 } }
     );
-    return true;
+    return await waitForWaveTrack(track.uri);
   } catch {
     // Older clients can still start a track and append the mix to the queue.
     return false;
@@ -634,7 +655,10 @@ function WavePage() {
     try {
       learning?.prepare(track, rest);
       const contextStarted = await playWaveContext(track, rest);
-      if (!contextStarted) await Spicetify.Player.playUri(track.uri);
+      if (!contextStarted) {
+        await Spicetify.Player.playUri(track.uri, {}, { alwaysPlaySomething: false, skipTo: { uri: track.uri } });
+        if (!await waitForWaveTrack(track.uri)) throw new Error("Spotify did not start the selected track");
+      }
       started = true;
       learning?.confirm(track.uri);
       if (!contextStarted && rest.length) {
@@ -642,7 +666,7 @@ function WavePage() {
       }
     } catch {
       learning?.cancel((started ? rest : [track, ...rest]).map(({ uri }) => uri));
-      setNotice(started ? "Первый трек запущен. Spotify не удалось добавить остальные треки в очередь." : "Spotify не удалось запустить трек.");
+      setNotice(started ? "Первый трек запущен. Spotify не удалось добавить остальные треки в очередь." : "Spotify не запустил выбранный трек. Попробуй выбрать его ещё раз.");
     } finally {
       setPlaying(false);
     }
