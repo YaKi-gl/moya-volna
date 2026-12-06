@@ -16,8 +16,7 @@ const waveFilterHintMap = {
   },
   language: {
     foreign: { filter: "English", reason: "Иностранная музыка", weight: 2.1 },
-    russian: { filter: "Russian", reason: "Русскоязычная музыка", weight: 2.1 },
-    instrumental: { filter: "instrumental", reason: "Инструментальная музыка", weight: 2.4, instrumental: true }
+    russian: { filter: "Russian", reason: "Русскоязычная музыка", weight: 2.1 }
   }
 };
 
@@ -42,14 +41,6 @@ function waveFilterQueries(settings = {}) {
     });
   }
   if (language) queries.unshift({ ...language });
-  if (settings.language === "instrumental") {
-    const use = { sleep: "sleep piano", work: "focus piano", chill: "chill guitar",
-      workout: "workout beats", gaming: "game soundtrack", road: "driving music" }[settings.activity];
-    const cue = use || { sad: "melancholy piano", calm: "calm piano", positive: "upbeat guitar",
-      energetic: "energetic electronic" }[settings.mood] || "solo piano";
-    queries.unshift({ ...language, filter: cue + " instrumental", mood: mood ? settings.mood : undefined,
-      activity: activity ? settings.activity : undefined });
-  }
   return queries;
 }
 
@@ -127,57 +118,11 @@ const waveActivityWords = {
   chill: /(?:^|[^\p{L}])(chill|relax|lo-fi|slow|расслаб|отдых|чил)/iu
 };
 
-// A small fallback of specific instrumental recordings from Spotify's catalog.
-const waveInstrumentalCatalog = [
-  ["4BDNTFqw9ZGwCTpKctG3lD", "3 Gymnopédies: No. 1", "Erik Satie, Pascal Rogé", 190, "soft"],
-  ["09w3i7W1nE01rG0T25upaG", "3 Gymnopédies: No. 3", "Erik Satie, Pascal Rogé", 154, "soft"],
-  ["4Df5xVNKyGGAUlsD92GVTq", "Gnossienne No. 1", "Erik Satie, Pascal Rogé", 224, "soft"],
-  ["67Onr2pkG1XJ7ne1tUQr9L", "Clair de Lune", "Claude Debussy, Peter Frank", 0, "soft"],
-  ["17i5jLpzndlQhbS4SrTd0B", "Cello Suite No. 1 in G Major: Prélude", "Johann Sebastian Bach, Yo-Yo Ma", 0, "soft"],
-  ["4NsPgRYUdHu2Q5JRNgXYU5", "Sweden", "C418", 215, "game"],
-  ["7GgeD9cQSNnbxwfb7Nu5O7", "Derezzed", "Daft Punk", 104, "fast"],
-  ["2ebrANtyjUzXoYnT4bddc5", "The Four Seasons: Summer III. Presto", "Antonio Vivaldi", 187, "fast"]
-];
-
-function waveInstrumentalFallback(settings, skipped, previousKeys) {
-  const group = ["sleep", "chill", "work"].includes(settings.activity) ? "soft"
-    : settings.activity === "gaming" ? "game"
-    : settings.activity === "workout" ? "fast"
-    : settings.mood === "energetic" ? "fast" : "soft";
-  const safeGroups = group === "game" ? ["game", "fast"] : group === "soft" ? ["soft", "game"] : ["fast"];
-  return waveInstrumentalCatalog
-    .filter((entry) => safeGroups.includes(entry[4]))
-    .map(([id, name, credits, duration, category]) => ({
-      uri: "spotify:track:" + id, name, duration_ms: duration * 1000,
-      artists: credits.split(", ").map((name) => ({ id: name, name })),
-      reason: "Инструментальная подборка", category
-    }))
-    .filter((track) => !skipped?.has(track.uri))
-    .sort((a, b) => {
-      const priority = (track) => Number(track.category === group) * 2 - Number(previousKeys.has(waveTrackKey(track)));
-      return priority(b) - priority(a);
-    });
-}
-
-function waveInstrumentalEvidence(track) {
-  return waveFilterMetadataLanguage(track) === "instrumental" || track.is_instrumental === true
-    || (Number.isFinite(track.instrumentalness) && track.instrumentalness >= 0.97);
-}
-
-function waveInstrumentalPriority(track) {
-  if (waveInstrumentalEvidence(track)) return 3;
-  const title = [track.name, track.album?.name, track.albumOfTrack?.name].filter(Boolean).join(" ");
-  if (/\b(instrumental|karaoke|solo piano|piano solo|piano version|piano cover)\b|инструментал|伴奏/iu.test(title)) return 2;
-  return track.waveInstrumentalMatch ? 1 : 0;
-}
-
 async function filterWaveCandidates(ranked, settings = {}) {
   if (!Array.isArray(ranked) || !ranked.length) return [];
   const language = settings.language;
-  const needLyrics = ["foreign", "russian", "instrumental"].includes(language);
-  const input = language === "instrumental"
-    ? [...ranked].sort((a, b) => waveInstrumentalPriority(b) - waveInstrumentalPriority(a)).slice(0, 40)
-    : ranked;
+  const needLyrics = language === "foreign" || language === "russian";
+  const input = ranked;
   const results = new Array(input.length);
   let nextIndex = 0;
   async function inspectNext() {
@@ -186,11 +131,11 @@ async function filterWaveCandidates(ranked, settings = {}) {
       const track = input[index];
       const metadata = waveFilterMetadataLanguage(track);
       const title = [track.name, track.album?.name, track.albumOfTrack?.name].filter(Boolean).join(" ");
-      const inspect = needLyrics && (language === "instrumental" || !metadata);
+      const inspect = needLyrics && !metadata;
       const evidence = inspect ? await waveFilterText(track.uri) : null;
       const lyrics = evidence?.text || "";
       const vocalLanguage = waveFilterLanguageCode(evidence?.language) || waveFilterLanguageFromLyrics(lyrics);
-      results[index] = { track, metadata, vocalLanguage, text: [title, lyrics].join(" "), lyrics };
+      results[index] = { track, metadata, vocalLanguage, text: [title, lyrics].join(" ") };
     }
   }
   await Promise.all(Array.from({ length: Math.min(4, input.length) }, inspectNext));
@@ -201,12 +146,6 @@ async function filterWaveCandidates(ranked, settings = {}) {
       if (item.metadata === "russian" || item.metadata === "foreign") return item.metadata === language;
       if (item.metadata === "instrumental") return false;
       return item.vocalLanguage === language;
-    });
-  } else if (language === "instrumental") {
-    candidates = candidates.filter((item) => {
-      if (/\p{L}/u.test(item.lyrics) || item.vocalLanguage === "russian" || item.vocalLanguage === "foreign") return false;
-      const musicOnly = /[♪♫♩♬]/u.test(item.lyrics) && /^[♪♫♩♬\s…,·–—-]+$/u.test(item.lyrics);
-      return musicOnly || item.vocalLanguage === "instrumental" || waveInstrumentalEvidence(item.track);
     });
   }
 

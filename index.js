@@ -93,7 +93,7 @@ async function latestWaveLikes() {
 
 const waveMoods = { "": "Любое", sad: "Грустное", positive: "Весёлое", calm: "Спокойное", energetic: "Драйвовое" };
 const waveActivities = { "": "Любое занятие", road: "В дороге", work: "Работаю", workout: "Тренируюсь", gaming: "Играю", sleep: "Засыпаю", chill: "Чилю" };
-const waveLanguages = { "": "Любой", foreign: "Иностранный", russian: "Русский", instrumental: "Без слов" };
+const waveLanguages = { "": "Любой", foreign: "Иностранный", russian: "Русский" };
 const waveSettingsKey = "moya-volna:settings:v1";
 
 function loadWaveSettings() {
@@ -188,8 +188,7 @@ async function buildWave(previous = [], mode = "personal", settings = {}) {
     const previousCandidate = pool.get(key);
     const matches = {
       waveMoodMatch: query.mood || previousCandidate?.waveMoodMatch,
-      waveActivityMatch: query.activity || previousCandidate?.waveActivityMatch,
-      waveInstrumentalMatch: query.instrumental || previousCandidate?.waveInstrumentalMatch
+      waveActivityMatch: query.activity || previousCandidate?.waveActivityMatch
     };
     if (!previousCandidate || previousCandidate.score < score) {
       pool.set(key, { ...track, score, reason: query.reason, ...matches });
@@ -204,8 +203,8 @@ async function buildWave(previous = [], mode = "personal", settings = {}) {
     data.tracks.items.forEach((track, rank) => scoreCandidate(track, rank, query));
   }));
   let nativeSearchResults = [];
-  if (presetQueries.length && (pool.size < 8 || settings.language === "instrumental")) {
-    const fallbackQueries = presetQueries.filter((query) => query.instrumental || pool.size < 8).slice(0, 7);
+  if (presetQueries.length && pool.size < 8) {
+    const fallbackQueries = presetQueries.slice(0, 7);
     nativeSearchResults = await Promise.allSettled(fallbackQueries.map(async (query) => {
       const tracks = await nativeWaveSearch(query.filter);
       tracks.forEach((track, rank) => scoreCandidate(track, rank, query));
@@ -256,15 +255,10 @@ async function buildWave(previous = [], mode = "personal", settings = {}) {
       return priority(b) - priority(a);
     }).slice(0, 24));
   }
-  const instrumentalFallback = !tracks.length && settings.language === "instrumental";
-  if (instrumentalFallback) {
-    tracks.push(...waveInstrumentalFallback(settings, feedback?.skipped, previousKeys));
-  }
   if (!tracks.length) {
     const searches = [...results, ...nativeSearchResults];
     throw new Error(!pool.size && searches.length && searches.every((result) => result.status === "rejected")
       ? "Поиск Spotify недоступен. Попробуй обновить подборку позже."
-      : settings.language === "instrumental" ? "Не нашлось треков, для которых Spotify подтверждает отсутствие слов."
       : hasFilters ? "Под эти настройки не нашлось треков. Попробуй изменить настроение, занятие или язык." : "Для этой волны не нашлось доступных треков.");
   }
   const sourceNames = ["история", "любимые треки", "топ-треки", "топ-исполнители"];
@@ -272,7 +266,6 @@ async function buildWave(previous = [], mode = "personal", settings = {}) {
   const missing = sourceNames.filter((_, index) => sources[index].status === "rejected");
   let summary = likedOnly || fromLibrary ? "Учтено любимых треков: " + likedTracks.length + "." : "";
   if (fromLibrary) summary += " В подборке треки из медиатеки. Новых вариантов в каталоге не нашлось.";
-  if (instrumentalFallback) summary += (summary ? " " : "") + "Показана запасная инструментальная подборка.";
   if (missing.length) summary += (summary ? " " : "") + "Недоступные источники — " + missing.join(", ") + ".";
   return { tracks, summary };
 }
