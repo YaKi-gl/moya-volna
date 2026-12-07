@@ -1,22 +1,22 @@
 // Search hints and evidence-based post-filtering for optional discovery filters.
 const waveFilterHintMap = {
   mood: {
-    sad: { filter: "melancholy", genre: "acoustic", reason: "Грустное настроение" },
-    positive: { filter: "happy", genre: "dance pop", reason: "Весёлое настроение" },
-    calm: { filter: "calm", genre: "ambient", reason: "Спокойное настроение" },
-    energetic: { filter: "high energy", genre: "electro house", reason: "Драйвовое настроение" }
+    sad: { filter: "melancholy", genre: "acoustic", reason: "Грустное настроение", phrases: ["melancholy piano", "sad acoustic", "грустное пианино"] },
+    positive: { filter: "happy", genre: "dance pop", reason: "Весёлое настроение", phrases: ["feel good pop", "upbeat funk", "весёлая поп музыка"] },
+    calm: { filter: "calm", genre: "ambient", reason: "Спокойное настроение", phrases: ["peaceful piano", "ambient piano", "meditation music", "спокойное пианино"] },
+    energetic: { filter: "high energy", genre: "electro house", reason: "Драйвовое настроение", phrases: ["high energy edm", "energetic rock", "драйвовый рок"] }
   },
   activity: {
-    work: { filter: "deep focus", genre: "minimal ambient", reason: "Для работы" },
-    road: { filter: "driving", genre: "classic rock", reason: "В дорогу" },
-    workout: { filter: "workout", genre: "hardstyle", reason: "Для тренировки" },
-    gaming: { filter: "gaming soundtrack", genre: "synthwave", reason: "Для игры" },
-    sleep: { filter: "sleep", genre: "ambient piano", reason: "Для сна" },
-    chill: { filter: "chill", genre: "lo-fi beats", reason: "Для отдыха" }
+    work: { filter: "deep focus", genre: "minimal ambient", reason: "Для работы", phrases: ["music for studying", "study beats", "музыка для работы"] },
+    road: { filter: "driving", genre: "classic rock", reason: "В дорогу", phrases: ["road trip rock", "driving playlist", "музыка в дорогу"] },
+    workout: { filter: "workout", genre: "hardstyle", reason: "Для тренировки", phrases: ["workout music", "running beats", "музыка для тренировки"] },
+    gaming: { filter: "gaming soundtrack", genre: "synthwave", reason: "Для игры", phrases: ["video game soundtrack", "gaming music", "музыка для игр"] },
+    sleep: { filter: "sleep", genre: "ambient piano", reason: "Для сна", phrases: ["sleep music", "music for sleep", "музыка для сна"] },
+    chill: { filter: "chill", genre: "lo-fi beats", reason: "Для отдыха", phrases: ["chill beats", "lo fi beats", "музыка для отдыха"] }
   },
   language: {
-    foreign: { filter: "English", reason: "Иностранная музыка", weight: 2.1 },
-    russian: { filter: "Russian", reason: "Русскоязычная музыка", weight: 2.1 }
+    foreign: { filter: "English", reason: "Иностранная музыка", weight: 2.1, phrases: ["foreign music"] },
+    russian: { filter: "Russian", reason: "Русскоязычная музыка", weight: 2.1, phrases: ["russian songs", "русские песни"] }
   }
 };
 
@@ -28,20 +28,25 @@ function waveFilterQueries(settings = {}) {
   for (const [axis, preset] of [["mood", mood], ["activity", activity]]) {
     if (!preset) continue;
     const match = { [axis]: settings[axis], reason: preset.reason, weight: 2.4 };
-    queries.push({ ...match, filter: preset.filter });
-    queries.push({ ...match, filter: 'genre:"' + preset.genre + '"' });
+    queries.push({ filter: preset.filter, reason: preset.reason, weight: 1.7 });
+    queries.push({ ...match, genre: preset.genre, phrases: preset.phrases, filter: 'genre:"' + preset.genre + '"' });
   }
   if (mood && activity) {
     queries.push({
       filter: mood.filter + ' genre:"' + activity.genre + '"',
       reason: mood.reason + " / " + activity.reason.toLowerCase(),
-      weight: 2.6,
-      mood: settings.mood,
-      activity: settings.activity
+      weight: 2.2,
+      genre: activity.genre
     });
   }
   if (language) queries.unshift({ ...language });
   return queries;
+}
+
+function waveNativeFilterQueries(queries) {
+  return queries.flatMap((query) => {
+    return [query, ...(query.phrases || []).map((filter) => ({ ...query, filter }))];
+  });
 }
 
 const waveFilterLyricsCache = new Map();
@@ -103,61 +108,76 @@ function waveFilterLanguageFromLyrics(text) {
   return null;
 }
 
-const waveMoodWords = {
-  sad: /(?:^|[^\p{L}])(sad|lonely|melanchol|heartbreak|goodbye|тоск|груст|печаль|расстав|слез)/iu,
-  positive: /(?:^|[^\p{L}])(happy|joy|smile|sunshine|счаст|радост|улыб|весел|весёл)/iu,
-  calm: /(?:^|[^\p{L}])(calm|quiet|soft|peaceful|тих|нежн|спокой)/iu,
-  energetic: /(?:^|[^\p{L}])(high energy|upbeat|rush|power|энерг|драйв|скорост)/iu
+const waveMoodGenres = {
+  sad: /\b(melanchol\w*|sadcore|slowcore|emo|dark ambient)\b/i,
+  positive: /\b(feel good|dance pop|disco|funk|tropical house)\b/i,
+  calm: /\b(ambient|lo fi|meditation|bossa nova|soft jazz|quiet storm|calm piano)\b/i,
+  energetic: /\b(hardstyle|drum and bass|drum n bass|hard rock|metal|hardcore|speedcore|electro house|phonk)\b/i
 };
-const waveActivityWords = {
-  work: /(?:^|[^\p{L}])(focus|concentrat|productiv|deep work|сосредоточ|концентрац|работ)/iu,
-  road: /(?:^|[^\p{L}])(road|drive|driving|highway|journey|travel|дорог|путь|еду|машин)/iu,
-  workout: /(?:^|[^\p{L}])(workout|training|fitness|gym|тренир|трениров|разминк)/iu,
-  gaming: /(?:^|[^\p{L}])(gaming|game|soundtrack|arcade|boss battle|игр|саундтрек)/iu,
-  sleep: /(?:^|[^\p{L}])(sleep|lullaby|bedtime|dream|колыбель|сон|засып)/iu,
-  chill: /(?:^|[^\p{L}])(chill|relax|lo-fi|slow|расслаб|отдых|чил)/iu
+const waveActivityGenres = {
+  work: /\b(lo fi|minimal ambient|ambient piano|study beats|deep focus|soft jazz)\b/i,
+  road: /\b(classic rock|road trip|heartland rock|americana)\b/i,
+  workout: /\b(hardstyle|hardcore|drum and bass|drum n bass|speedcore|phonk|workout music)\b/i,
+  gaming: /\b(synthwave|chiptune|video game music|game soundtrack)\b/i,
+  sleep: /\b(ambient|lullab\w*|meditation|sleep music|calm piano)\b/i,
+  chill: /\b(lo fi|downtempo|chillout|bossa nova|soft jazz|ambient)\b/i
 };
+function waveStyleLabel(value, preset) {
+  const words = " " + value.replace(/[^\p{L}\p{N}]+/gu, " ").trim() + " ";
+  return preset?.phrases.some((phrase) => words.includes(" " + phrase + " "));
+}
+
+function waveStyleEvidence(track, settings) {
+  const { mood, activity } = settings;
+  const normalize = (genre) => String(genre).trim().toLowerCase().replace(/[-_]/g, " ");
+  const styles = (track.waveGenres || []).map(normalize).join(" / ");
+  const queryStyles = (track.waveQueryGenres || []).map(normalize).join(" / ");
+  const album = normalize(track.album?.name || track.albumOfTrack?.name || "");
+  const moodFit = waveMoodGenres[mood]?.test(styles);
+  const activityFit = waveActivityGenres[activity]?.test(styles);
+  const explicitlyHeavy = waveMoodGenres.energetic.test(styles);
+  if (!moodFit && mood === "calm" && explicitlyHeavy) return null;
+  if (!activityFit && activity === "sleep" && explicitlyHeavy) return null;
+
+  // A text search retrieves candidates. Require style evidence from metadata or a structured genre query.
+  const title = normalize(track.name || "");
+  const moodPreset = waveFilterHintMap.mood[mood];
+  const activityPreset = waveFilterHintMap.activity[activity];
+  const moodHint = waveStyleLabel(album, moodPreset) || waveStyleLabel(title, moodPreset)
+    || waveMoodGenres[mood]?.test(queryStyles)
+    || (mood === "calm" && /^(calm piano|soft piano|sleep music|music for sleep|deep sleep)$/.test(album))
+    || (mood === "sad" && album === "sad piano");
+  const activityHint = waveStyleLabel(album, activityPreset) || waveStyleLabel(title, activityPreset)
+    || waveActivityGenres[activity]?.test(queryStyles)
+    || (activity === "sleep" && /^(deep sleep|ambient piano|lullabies)$/.test(album))
+    || (activity === "work" && /^(deep focus|study music)$/.test(album));
+  const moodEvidence = moodFit ? 2 : moodHint || (mood && track.waveMoodMatch === mood) ? 1 : 0;
+  const activityEvidence = activityFit ? 2 : activityHint || (activity && track.waveActivityMatch === activity) ? 1 : 0;
+  if ((mood && !moodEvidence) || (activity && !activityEvidence)) return null;
+  return moodEvidence + activityEvidence;
+}
 
 async function filterWaveCandidates(ranked, settings = {}) {
   if (!Array.isArray(ranked) || !ranked.length) return [];
   const language = settings.language;
   const needLyrics = language === "foreign" || language === "russian";
-  const input = ranked;
+  const input = ranked.flatMap((track) => {
+    const evidence = waveStyleEvidence(track, settings);
+    return evidence === null ? [] : [{ track, evidence }];
+  });
   const results = new Array(input.length);
   let nextIndex = 0;
   async function inspectNext() {
     while (nextIndex < input.length) {
       const index = nextIndex++;
-      const track = input[index];
-      const metadata = waveFilterMetadataLanguage(track);
-      const title = [track.name, track.album?.name, track.albumOfTrack?.name].filter(Boolean).join(" ");
-      const inspect = needLyrics && !metadata;
-      const evidence = inspect ? await waveFilterText(track.uri) : null;
-      const lyrics = evidence?.text || "";
-      const vocalLanguage = waveFilterLanguageCode(evidence?.language) || waveFilterLanguageFromLyrics(lyrics);
-      results[index] = { track, metadata, vocalLanguage, text: [title, lyrics].join(" ") };
+      const { track, evidence } = input[index];
+      const metadata = needLyrics ? waveFilterMetadataLanguage(track) : null;
+      const lyrics = needLyrics && !metadata ? await waveFilterText(track.uri) : null;
+      const vocalLanguage = waveFilterLanguageCode(lyrics?.language) || waveFilterLanguageFromLyrics(lyrics?.text);
+      if (needLyrics && (metadata || vocalLanguage) !== language) continue;
+      results[index] = { ...track, score: (Number(track.score) || 0) + evidence * 1.2 };
     }
   }
   await Promise.all(Array.from({ length: Math.min(4, input.length) }, inspectNext));
-
-  let candidates = results;
-  if (language === "russian" || language === "foreign") {
-    candidates = candidates.filter((item) => {
-      if (item.metadata === "russian" || item.metadata === "foreign") return item.metadata === language;
-      if (item.metadata === "instrumental") return false;
-      return item.vocalLanguage === language;
-    });
-  }
-
-  const mood = waveMoodWords[settings.mood];
-  const activity = waveActivityWords[settings.activity];
-  if (!mood && !activity) return candidates.map(({ track }) => track);
-
-  return candidates.map(({ track, text }) => {
-    const moodMatch = mood && track.waveMoodMatch === settings.mood;
-    const activityMatch = activity && track.waveActivityMatch === settings.activity;
-    const bonus = (moodMatch ? 1.5 : 0) + (activityMatch ? 1.5 : 0)
-      + (mood?.test(text) ? 0.6 : 0) + (activity?.test(text) ? 0.6 : 0);
-    return { ...track, score: (Number(track.score) || 0) + bonus };
-  }).sort((a, b) => b.score - a.score);
+  return results.filter(Boolean).sort((a, b) => b.score - a.score);
 }

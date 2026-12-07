@@ -12,9 +12,11 @@
   let pending = new Map();
   let active;
   let player;
+  let sessionId;
+  let sessionNumber = 0;
 
   function record(value) {
-    history = [...history, { uri: active.uri, artists: active.artists, value, time: Date.now() }]
+    history = [...history, { uri: active.uri, artists: active.artists, genres: active.genres, session: sessionId, value, time: Date.now() }]
       .filter((entry) => Date.now() - entry.time < 3 * month)
       .slice(-300);
     try {
@@ -25,8 +27,8 @@
     active.recorded = true;
   }
 
-  function finish() {
-    if (active && !active.recorded && (active.heard > 0 || (active.samples === 0 && active.wasPlaying))) {
+  function finish(skipped = false) {
+    if (skipped && active && !active.recorded && (active.heard > 0 || (active.position <= 500 && active.wasPlaying))) {
       const isEarly = active.heard <= Math.min(12000, active.duration * 0.18);
       const nearEnd = active.position >= active.duration * 0.9;
       if (isEarly && !nearEnd && !active.uncertain) {
@@ -41,7 +43,7 @@
     const track = pending.get(uri);
     pending.delete(uri);
     active = track ? {
-      ...track, time: performance.now(), heard: 0, position: 0, samples: 0,
+      ...track, time: performance.now(), heard: 0, position: 0,
       wasPlaying: player.isPlaying()
     } : undefined;
   }
@@ -60,7 +62,6 @@
     } else if (advance < -550 || advance > elapsed + 550 || elapsed > 2500) {
       active.uncertain = true;
     }
-    active.samples += 1;
     active.position = position;
     active.time = time;
     active.wasPlaying = playing;
@@ -70,9 +71,19 @@
   }
 
   globalThis.moyaVolnaLearning = {
-    finishCurrent() {
-      sample();
+    startSession() {
       finish();
+      pending.clear();
+      sessionId = Date.now() + ":" + ++sessionNumber;
+    },
+    endSession() {
+      finish();
+      pending.clear();
+      sessionId = undefined;
+    },
+    finishCurrent(reason) {
+      sample();
+      finish(reason === "skip");
     },
     prepare(first, rest) {
       pending = new Map([first, ...rest]
@@ -80,7 +91,8 @@
         .map((track) => [track.uri, {
           uri: track.uri,
           duration: track.duration_ms,
-          artists: (track.artists || []).map((artist) => artist.id).filter(Boolean)
+          artists: (track.artists || []).map((artist) => artist.id).filter(Boolean),
+          genres: track.waveGenres || []
         }]));
     },
     confirm(uri) {
@@ -91,19 +103,40 @@
     },
     profile() {
       const artists = new Map();
+      const genres = new Map();
       const skipped = new Set();
       const latest = new Map();
       for (const entry of history) {
         const age = Date.now() - entry.time;
         if (age < 0 || age > 3 * month || !Array.isArray(entry.artists)) continue;
-        latest.set(entry.uri, entry.value);
-        const value = entry.value * 0.5 ** (age / month);
+        const track = latest.get(entry.uri) || { positive: null, skip: null, sessions: new Set() };
+        if (entry.value > 0) {
+          track.positive = entry;
+          track.skip = null;
+          track.sessions.clear();
+        } else if (entry.value < 0 && age < month) {
+          track.skip = entry;
+          if (entry.session) track.sessions.add(entry.session);
+        }
+        latest.set(entry.uri, track);
+      }
+      for (const [uri, track] of latest) {
+        const currentSkip = sessionId && track.skip?.session === sessionId;
+        const repeatedSkip = track.sessions.size >= 2;
+        const entry = currentSkip || repeatedSkip ? track.skip : track.positive;
+        if (!entry) continue;
+        if (entry === track.skip) skipped.add(uri);
+        const value = entry.value * 0.5 ** ((Date.now() - entry.time) / month);
         entry.artists.forEach((id, rank) => {
           artists.set(id, (artists.get(id) || 0) + value / (1 + rank));
         });
+        if (Array.isArray(entry.genres)) {
+          for (const genre of entry.genres) {
+            genres.set(genre, (genres.get(genre) || 0) + value / Math.sqrt(entry.genres.length));
+          }
+        }
       }
-      for (const [uri, value] of latest) if (value < 0) skipped.add(uri);
-      return { artists, skipped };
+      return { artists, genres, skipped };
     }
   };
 

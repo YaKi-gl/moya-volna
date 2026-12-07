@@ -1,8 +1,12 @@
 const waveApi = (route) => Spicetify.CosmosAsync.get("https://api.spotify.com/v1/" + route);
 const waveTrack = (track) => /^spotify:track:[a-zA-Z0-9]{22}$/.test(track?.uri);
+const waveClean = (value) => (value || "").normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
+const waveTrackTitle = (track) => waveClean(track.name)
+  .replace(/\s+(?:[-–—]\s*|[([])(?:\d{4}\s+)?(?:remaster(?:ed)?|live(?: at| from| in)?)(?:\W.*|$)/u, "");
 const waveTrackKey = (track) => {
-  const clean = (value) => (value || "").trim().toLowerCase();
-  return clean(track.artists?.[0]?.name) + "|" + clean(track.name);
+  const title = waveTrackTitle(track);
+  if (/^(deep focus|sleep music|study music|music for studying|deep sleep|ambient piano|peaceful piano|meditation music|chill beats)$/.test(title)) return title;
+  return waveClean(track.artists?.[0]?.name) + "|" + title;
 };
 
 function waveArtistId(artist) {
@@ -16,9 +20,10 @@ function normalizeWaveTrack(track) {
     ...track,
     artists: artists.map((artist) => ({
       id: waveArtistId(artist),
-      name: artist.name || artist.profile?.name
+      name: artist.name || artist.profile?.name,
+      genres: artist.genres
     })),
-    album: { images: [...(album?.images || []), ...(album?.coverArt?.sources || [])] },
+    album: { ...album, images: [...(album?.images || []), ...(album?.coverArt?.sources || [])] },
     duration_ms: track.duration_ms ?? track.duration?.milliseconds ?? track.duration?.totalMilliseconds ?? track.trackDuration?.totalMilliseconds,
     is_playable: track.is_playable ?? track.isPlayable ?? track.playability?.playable
   };
@@ -109,12 +114,13 @@ function loadWaveSettings() {
   }
 }
 
-async function buildWave(previous = [], mode = "personal", settings = {}) {
+async function buildWave(previous = [], mode = "personal", settings = {}, refill = false) {
   const hasFilters = Boolean(settings.mood || settings.activity || settings.language);
   const presetQueries = hasFilters ? waveFilterQueries(settings) : [];
   const feedback = globalThis.moyaVolnaLearning?.profile();
   const affinity = (id) => feedback?.artists.get(id) || 0;
   const artistBias = (id) => Math.tanh(affinity(id) / 2);
+  const artistGenres = new Map();
   const likedOnly = mode === "liked";
   const [recent, liked, top, topArtists] = await Promise.allSettled([
     likedOnly ? null : waveApi("me/player/recently-played?limit=50"),
@@ -133,21 +139,36 @@ async function buildWave(previous = [], mode = "personal", settings = {}) {
   }
 
   const signals = [
-    { tracks: likedTracks, weight: 5 },
-    { tracks: recent.value?.items?.map((entry) => entry.track) || [], weight: 5 },
-    { tracks: top.value?.items || [], weight: 3 }
+    { tracks: likedTracks, weight: 5, reason: "Из любимых треков" },
+    { tracks: recent.value?.items?.map((entry) => entry.track) || [], weight: 5, reason: "Из недавних прослушиваний" },
+    { tracks: top.value?.items || [], weight: 3, reason: "Из топ-треков" }
   ];
   const artists = new Map();
   const genres = new Map();
   const known = new Set();
-  for (const { tracks, weight } of signals) {
+  const familiar = new Map();
+  const genreWeights = new Map();
+  function addGenre(genre, weight) {
+    const key = waveClean(genre);
+    const previous = genreWeights.get(key);
+    genreWeights.set(key, { name: genre, score: (previous?.score || 0) + weight });
+  }
+  for (const { tracks, weight, reason } of signals) {
+    const seen = new Set();
     tracks.forEach((track, rank) => {
       if (!waveTrack(track)) return;
       known.add(track.uri);
-      known.add(waveTrackKey(track));
+      const key = waveTrackKey(track);
+      known.add(key);
+      if (seen.has(key)) return;
+      seen.add(key);
+      const signal = weight / (1 + rank / 12);
+      if (!familiar.has(track.uri)) familiar.set(track.uri, { track, reason, signal });
+      if (hasFilters) for (const genre of track.genres || []) addGenre(genre, signal);
       track.artists?.forEach((artist, credit) => {
         if (!artist.id || !artist.name) return;
-        const score = weight / ((1 + rank / 12) * (1 + credit));
+        if (artist.genres?.length) artistGenres.set(artist.id, artist.genres);
+        const score = signal / (1 + credit);
         artists.set(artist.id, { ...artist, score: (artists.get(artist.id)?.score || 0) + score });
       });
     });
@@ -156,10 +177,29 @@ async function buildWave(previous = [], mode = "personal", settings = {}) {
     if (!artist.id || !artist.name) return;
     const score = 3 / (1 + rank / 6);
     artists.set(artist.id, { ...artist, score: (artists.get(artist.id)?.score || 0) + score });
+    if (artist.genres?.length) artistGenres.set(artist.id, artist.genres);
     for (const genre of artist.genres || []) genres.set(genre, (genres.get(genre) || 0) + score);
   });
+  if (hasFilters) {
+    if (!familiar.size && !artists.size) {
+      throw new Error("Для персональной волны послушай несколько треков или добавь музыку в «Любимые треки».");
+    }
+    for (const [id, tags] of artistGenres) {
+      for (const genre of tags) addGenre(genre, artists.get(id).score);
+    }
+  }
+  const strongestArtist = Math.max(1, ...[...artists.values()].map(({ score }) => score));
+  const strongestGenre = Math.max(1, ...[...genreWeights.values()].map(({ score }) => score));
+  function personalScore(track) {
+    const lead = track.artists?.[0];
+    const favorite = familiar.get(track.uri);
+    const direct = artists.get(lead?.id);
+    const genreScore = Math.max(0, ...track.waveGenres.map((genre) => genreWeights.get(waveClean(genre))?.score || 0));
+    if (favorite || direct) return 2.6 + 1.4 * Math.sqrt((direct?.score || 0) / strongestArtist);
+    return genreScore > 0 ? 1 + Math.sqrt(genreScore / strongestGenre) : 0;
+  }
   const seeds = [...artists.values()]
-    .map((artist) => ({ ...artist, score: artist.score * (1 + 0.75 * artistBias(artist.id)) }))
+    .map((artist) => ({ ...artist, score: Math.sqrt(artist.score) * (1 + 0.65 * artistBias(artist.id)) }))
     .sort((a, b) => b.score - a.score)
     .slice(0, 7);
   if (!seeds.length && !likedTracks.length && !presetQueries.length) throw new Error("Послушай несколько треков или добавь музыку в «Любимые треки», затем обнови подборку.");
@@ -170,96 +210,120 @@ async function buildWave(previous = [], mode = "personal", settings = {}) {
     reason: "Из каталога " + artist.name,
     weight: 2 + artist.score / seeds[0].score
   }));
-  [...genres.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).forEach(([genre]) => {
-    queries.push({ filter: 'genre:"' + genre.replace(/"/g, "") + '"', reason: "По жанру " + genre, weight: 2.4 });
+  const discoveryGenres = hasFilters
+    ? [...genreWeights.values()].map(({ name, score }) => [name, score])
+    : [...genres.entries()];
+  discoveryGenres.sort((a, b) => b[1] - a[1]).slice(0, 3).forEach(([genre]) => {
+    queries.push({ filter: 'genre:"' + genre.replace(/"/g, "") + '"', genre, reason: "По жанру " + genre, weight: 2.5 });
   });
 
   queries.push(...presetQueries);
   const pool = new Map();
   const previousKeys = new Set(previous.map(waveTrackKey));
-  function scoreCandidate(track, rank, query) {
+  function scoreCandidate(track, rank, query, structured = false) {
     if (!waveTrack(track) || track.is_playable === false || track.restrictions?.reason) return;
     if (query.artist && !track.artists?.some((artist) => artist.id === query.artist.id)) return;
     const key = waveTrackKey(track);
-    if (known.has(track.uri) || known.has(key) || feedback?.skipped.has(track.uri)) return;
-    const preference = artistBias(track.artists?.[0]?.id) * 2;
-    const repetitionPenalty = previousKeys.has(key) ? 2 : 0;
-    const score = query.weight + preference + 1 / (1 + rank / 4) + Math.random() * 0.9 - repetitionPenalty;
-    const previousCandidate = pool.get(key);
+    if ((!hasFilters && (known.has(track.uri) || known.has(key))) || feedback?.skipped.has(track.uri)) return;
+    if (refill && previousKeys.has(key)) return;
+    const lead = track.artists?.[0];
+    const previousCandidate = pool.get(track.uri);
     const matches = {
-      waveMoodMatch: query.mood || previousCandidate?.waveMoodMatch,
-      waveActivityMatch: query.activity || previousCandidate?.waveActivityMatch
+      waveMoodMatch: (structured && query.mood) || previousCandidate?.waveMoodMatch,
+      waveActivityMatch: (structured && query.activity) || previousCandidate?.waveActivityMatch,
+      waveQueryGenres: [...new Set([...(previousCandidate?.waveQueryGenres || []), ...(structured && query.genre ? [query.genre] : [])])],
+      waveGenres: [...new Set([...(previousCandidate?.waveGenres || []), ...(lead?.genres || []), ...(artistGenres.get(lead?.id) || []), ...(track.genres || []), ...(familiar.get(track.uri)?.track.genres || [])])]
     };
-    if (!previousCandidate || previousCandidate.score < score) {
-      pool.set(key, { ...track, score, reason: query.reason, ...matches });
+    const score = query.weight + 1 / (1 + rank / 4)
+      - (familiar.has(track.uri) ? 1.4 : 0) - (previousKeys.has(key) ? 2 : 0);
+    if (!previousCandidate || previousCandidate.score < score || (previousCandidate.score === score && query.reason.localeCompare(previousCandidate.reason) < 0)) {
+      pool.set(track.uri, { ...track, score, reason: query.reason, ...matches });
     } else {
       Object.assign(previousCandidate, matches);
     }
   }
 
-  const results = await Promise.allSettled(queries.map(async (query) => {
-    const data = await waveApi("search?type=track&limit=10&q=" + encodeURIComponent(query.filter));
+  async function webSearch(query, offset = 0) {
+    const data = await waveApi("search?type=track&limit=10" + (offset ? "&offset=" + offset : "") + "&q=" + encodeURIComponent(query.filter));
     if (!Array.isArray(data?.tracks?.items)) throw new Error("Invalid Spotify search response");
-    data.tracks.items.forEach((track, rank) => scoreCandidate(track, rank, query));
-  }));
-  let nativeSearchResults = [];
-  if (presetQueries.length && pool.size < 8) {
-    const fallbackQueries = presetQueries.slice(0, 7);
-    nativeSearchResults = await Promise.allSettled(fallbackQueries.map(async (query) => {
-      const tracks = await nativeWaveSearch(query.filter);
-      tracks.forEach((track, rank) => scoreCandidate(track, rank, query));
-    }));
+    return { query, tracks: data.tracks.items, next: data.tracks.next, offset, structured: true };
   }
-  async function addNativeCandidates() {
-    await Promise.allSettled(queries.filter((query) => query.artist).map(async (query) => {
-      const tracks = await nativeWaveArtistTracks(query.artist);
-      tracks.forEach((track, rank) => scoreCandidate(track, rank, query));
-    }));
+  async function collect(searches) {
+    const results = await Promise.allSettled(searches);
+    for (const { value } of results) {
+      if (!value) continue;
+      const { query, tracks, offset = 0, structured = false } = value;
+      tracks.forEach((track, rank) => scoreCandidate(track, rank + offset, query, structured));
+    }
+    return results;
+  }
+  const results = await collect(queries.map((query) => webSearch(query)));
+  const fallbacks = [];
+  function rankCandidates() {
+    const candidates = [...pool.values()];
+    if (!hasFilters) return candidates;
+    return filterWaveCandidates(candidates.flatMap((track) => {
+      const match = personalScore(track);
+      if (!match) return [];
+      const saved = familiar.get(track.uri)?.track;
+      const language = waveFilterMetadataLanguage(track) || waveFilterMetadataLanguage(saved);
+      const albumName = track.album?.name || track.albumOfTrack?.name || saved?.album?.name || saved?.albumOfTrack?.name;
+      return [{ ...track, score: track.score + match, language,
+        album: albumName ? { ...track.album, name: albumName } : track.album }];
+    }), settings);
   }
 
-  async function rankCandidates() {
-    const candidates = [...pool.values()].sort((a, b) => b.score - a.score);
-    return hasFilters ? filterWaveCandidates(candidates, settings) : candidates;
-  }
-
-  const usedNative = pool.size < 8;
-  if (usedNative) await addNativeCandidates();
+  const isSparse = (tracks) => new Set(tracks.map(waveTrackKey)).size < 12;
   let ranked = await rankCandidates();
-  if (settings.language && ranked.length < 6 && !usedNative && seeds.length) {
-    await addNativeCandidates();
+  if (isSparse(ranked)) {
+    const nativeQueries = hasFilters ? waveNativeFilterQueries(presetQueries) : [];
+    if (hasFilters) {
+      const focused = presetQueries.filter((query) => query.mood || query.activity);
+      for (const { artist, reason, weight } of queries.filter((query) => query.artist).slice(0, 3)) {
+        for (const { phrases } of focused) {
+          nativeQueries.push({ filter: artist.name + " " + phrases[0], artist, reason, weight });
+        }
+      }
+    }
+    fallbacks.push(...await collect([
+      ...nativeQueries.map(async (query) => ({ query, tracks: await nativeWaveSearch(query.filter) })),
+      ...queries.filter((query) => query.artist).map(async (query) => ({
+        query, tracks: await nativeWaveArtistTracks(query.artist)
+      }))
+    ]));
     ranked = await rankCandidates();
   }
-  const tracks = [];
-  const artistCounts = new Map();
-  while (ranked.length && tracks.length < 24) {
-    const lead = (track) => track?.artists?.[0]?.id;
-    const lastArtist = lead(tracks.at(-1));
-    const hasRoom = (track) => (artistCounts.get(lead(track)) || 0) < 4;
-    const varied = ranked.findIndex((track) => lead(track) !== lastArtist && hasRoom(track));
-    const next = varied === -1 ? ranked.findIndex(hasRoom) : varied;
-    if (next === -1) break;
-    const [track] = ranked.splice(next, 1);
-    artistCounts.set(lead(track), (artistCounts.get(lead(track)) || 0) + 1);
-    tracks.push(track);
+  if (isSparse(ranked) || refill) {
+    const more = results.filter(({ value }) => value?.next).slice(0, 8);
+    if (more.length) {
+      fallbacks.push(...await collect(more.map(({ value }) => webSearch(value.query, 10))));
+      ranked = await rankCandidates();
+    }
   }
+  if (hasFilters && isSparse(ranked)) {
+    for (const { track, reason, signal } of familiar.values()) {
+      if (!pool.has(track.uri)) scoreCandidate(track, 0, { reason, weight: 1 + signal / 5 });
+    }
+    ranked = await rankCandidates();
+  }
+  const tracks = orderWaveTracks(ranked, feedback).slice(0, 24);
   const fromLibrary = !hasFilters && !tracks.length && likedTracks.length > 0;
   if (fromLibrary) {
     const saved = new Map();
     for (const track of likedTracks) {
-      if (track.is_playable === false || feedback?.skipped.has(track.uri)) continue;
+      if (track.is_playable === false || track.restrictions?.reason || feedback?.skipped.has(track.uri)) continue;
       const key = waveTrackKey(track);
-      if (!saved.has(key)) saved.set(key, { ...track, reason: "Из любимых треков" });
+      if ((!refill || !previousKeys.has(key)) && !saved.has(key)) saved.set(key, { ...track, reason: "Из любимых треков" });
     }
-    tracks.push(...[...saved.values()].sort((a, b) => {
-      const priority = (track) => artistBias(track.artists[0]?.id) - (previousKeys.has(waveTrackKey(track)) ? 1 : 0);
-      return priority(b) - priority(a);
-    }).slice(0, 24));
+    tracks.push(...orderWaveTracks([...saved.values()].map((track) => ({
+      ...track, score: previousKeys.has(waveTrackKey(track)) ? -1 : 0
+    })), feedback).slice(0, 24));
   }
   if (!tracks.length) {
-    const searches = [...results, ...nativeSearchResults];
+    const searches = [...results, ...fallbacks];
     throw new Error(!pool.size && searches.length && searches.every((result) => result.status === "rejected")
       ? "Поиск Spotify недоступен. Попробуй обновить подборку позже."
-      : hasFilters ? "Под эти настройки не нашлось треков. Попробуй изменить настроение, занятие или язык." : "Для этой волны не нашлось доступных треков.");
+      : hasFilters ? "Под эти настройки не нашлось треков, связанных с твоей музыкой. Попробуй изменить настроение, занятие или язык." : "Для этой волны не нашлось доступных треков.");
   }
   const sourceNames = ["история", "любимые треки", "топ-треки", "топ-исполнители"];
   const sources = [recent, liked, top, topArtists];
@@ -267,10 +331,10 @@ async function buildWave(previous = [], mode = "personal", settings = {}) {
   let summary = likedOnly || fromLibrary ? "Учтено любимых треков: " + likedTracks.length + "." : "";
   if (fromLibrary) summary += " В подборке треки из медиатеки. Новых вариантов в каталоге не нашлось.";
   if (missing.length) summary += (summary ? " " : "") + "Недоступные источники — " + missing.join(", ") + ".";
-  return { tracks: tracks.map((track) => ({ ...track, waveAffinity: artistBias(track.artists?.[0]?.id) })), summary };
+  return { tracks, summary };
 }
 
-function waveArtworkUrls(item, preferSmall = false) {
+function waveArtworkUrls(item) {
   const sources = [
     item?.metadata?.image_xlarge_url,
     item?.metadata?.image_large_url,
@@ -279,7 +343,6 @@ function waveArtworkUrls(item, preferSmall = false) {
     ...(item?.album?.images || []),
     ...(item?.albumOfTrack?.coverArt?.sources || [])
   ];
-  if (preferSmall) sources.reverse();
   const urls = new Set();
   for (const image of sources) {
     const artwork = typeof image === "string" ? image : image?.url || image?.uri;
@@ -555,21 +618,56 @@ async function waitForWaveTrack(uri) {
   });
 }
 
-async function playWaveContext(track, rest) {
+async function playWaveContext(track) {
   const player = Spicetify.Platform?.PlayerAPI;
   if (!player?.play) return false;
 
   try {
     await player.play(
-      { uri: track.uri, pages: [{ items: [track, ...rest].map(({ uri }) => ({ uri })) }] },
+      { uri: track.uri, pages: [{ items: [{ uri: track.uri }] }] },
       { featureIdentifier: "unknown" },
       { shuffle: false, alwaysPlaySomething: false, skipTo: { uri: track.uri, index: 0 } }
     );
     return await waitForWaveTrack(track.uri);
   } catch {
-    // Older clients can still start a track and append the mix to the queue.
+    // Older clients can still start the track with playUri.
     return false;
   }
+}
+
+function orderWaveTracks(candidates, feedback, heard = []) {
+  const recent = heard.slice(-8);
+  const albumKey = (track) => track.album?.id || track.album?.uri;
+  const remaining = candidates.filter((track) => !feedback?.skipped.has(track.uri));
+  const result = [];
+  const baseScores = new Map(remaining.map((track) => {
+    const artist = track.artists?.[0]?.id;
+    const artistScore = Math.tanh((feedback?.artists.get(artist) || 0) / 2);
+    const genres = track.waveGenres || [];
+    const genreScore = genres.length
+      ? genres.reduce((sum, genre) => sum + Math.tanh((feedback?.genres?.get(genre) || 0) / 2), 0) / genres.length : 0;
+    return [track, (track.score || 0) + 2.5 * artistScore + 0.9 * genreScore];
+  }));
+  function priority(track) {
+    const artist = track.artists?.[0]?.id;
+    const repeats = artist ? recent.filter((item) => item.artists?.[0]?.id === artist).length : 0;
+    const last = artist && recent.at(-1)?.artists?.[0]?.id === artist;
+    const album = albumKey(track);
+    const albumRepeats = album ? recent.filter((item) => albumKey(item) === album).length : 0;
+    return baseScores.get(track) - repeats * 0.6 - (last ? 0.8 : 0) - albumRepeats * 0.35;
+  }
+  while (remaining.length && result.length < 24) {
+    remaining.sort((a, b) => priority(b) - priority(a) || a.uri.localeCompare(b.uri));
+    const track = remaining.shift();
+    const key = waveTrackKey(track);
+    for (let index = remaining.length - 1; index >= 0; index--) {
+      if (waveTrackKey(remaining[index]) === key) remaining.splice(index, 1);
+    }
+    result.push(track);
+    recent.push(track);
+    if (recent.length > 8) recent.shift();
+  }
+  return result;
 }
 
 function createLiveWaveSource(result, build) {
@@ -579,7 +677,6 @@ function createLiveWaveSource(result, build) {
   let revision = 0;
   let exhausted = false;
   let latest = result;
-  let lastArtist;
 
   function add(result) {
     latest = result;
@@ -595,20 +692,13 @@ function createLiveWaveSource(result, build) {
   }
 
   function ordered() {
-    const feedback = globalThis.moyaVolnaLearning?.profile();
-    const priority = (track) => {
-      const artist = track.artists?.[0]?.id;
-      const affinity = Math.tanh((feedback?.artists.get(artist) || 0) / 2);
-      return (track.score || 0) + 2 * (affinity - (track.waveAffinity || 0)) - (artist && artist === lastArtist ? 0.25 : 0);
-    };
-    return candidates.filter((track) => !feedback?.skipped.has(track.uri))
-      .sort((a, b) => priority(b) - priority(a));
+    return orderWaveTracks(candidates, globalThis.moyaVolnaLearning?.profile(), [...heard.values()]);
   }
 
   function topUp() {
     if (pending || exhausted) return pending;
     const version = revision;
-    pending = build([...heard.values()].slice(-24).concat(candidates)).then((result) => {
+    pending = build([...heard.values()].concat(candidates)).then((result) => {
       if (version !== revision) return;
       exhausted = add(result) === 0;
     }).catch(() => {
@@ -624,7 +714,6 @@ function createLiveWaveSource(result, build) {
     remember(track) {
       const key = waveTrackKey(track);
       heard.set(key, track);
-      lastArtist = track.artists?.[0]?.id;
       candidates = candidates.filter((candidate) => waveTrackKey(candidate) !== key);
     },
     replace(result, nextBuild) {
@@ -644,8 +733,8 @@ function createLiveWaveSource(result, build) {
       }
       return available[0] || null;
     },
-    preview(current) {
-      return { tracks: [current, ...ordered()].slice(0, 24), summary: latest.summary, live: true };
+    preview() {
+      return { tracks: ordered(), summary: latest.summary, live: true };
     }
   };
 }
@@ -685,21 +774,26 @@ function WavePage() {
   async function refresh(nextMode = "personal", autoPlay = false, nextSettings = settings) {
     setLoading(true);
     setNotice("");
+    setMode(nextMode);
+    if (autoPlay && liveSource.current) globalThis.moyaVolnaLive?.stop();
     try {
       const result = await buildWave(mix.tracks, nextMode, nextSettings);
       if (mounted.current) {
         setMix(result);
-        setMode(nextMode);
-        const loadMore = (previous) => buildWave(previous, nextMode, nextSettings);
+        const loadMore = (previous) => buildWave(previous, nextMode, nextSettings, true);
         if (autoPlay) {
           await startLiveWave(result, nextMode, nextSettings);
         } else if (liveSource.current) {
           liveSource.current.replace(result, loadMore);
-          if (liveNow.current) setMix(liveSource.current.preview(liveNow.current));
+          if (liveNow.current) setMix(liveSource.current.preview());
         }
       }
     } catch (error) {
-      if (mounted.current) setNotice(error.message || "Не удалось обновить подборку.");
+      if (mounted.current) {
+        globalThis.moyaVolnaLive?.stop();
+        setMix({ tracks: [], summary: "" });
+        setNotice(error.message || "Не удалось обновить подборку.");
+      }
     } finally {
       if (mounted.current) setLoading(false);
     }
@@ -715,6 +809,7 @@ function WavePage() {
     const next = { ...settings, [key]: value };
     setSettings(next);
     setMix({ tracks: [], summary: "" });
+    if (liveSource.current) globalThis.moyaVolnaLearning?.startSession?.();
     try {
       localStorage.setItem(waveSettingsKey, JSON.stringify(next));
     } catch {
@@ -734,56 +829,53 @@ function WavePage() {
   async function startLiveWave(result, nextMode, nextSettings) {
     const engine = globalThis.moyaVolnaLive;
     const first = result.tracks[0];
-    if (!engine) return play(first, result.tracks.slice(1));
+    if (!engine) return play(first);
 
-    const source = createLiveWaveSource(result, (previous) => buildWave(previous, nextMode, nextSettings));
+    const source = createLiveWaveSource(result, (previous) => buildWave(previous, nextMode, nextSettings, true));
     const onStop = (reason) => {
       if (liveSource.current !== source) return;
       liveSource.current = null;
       liveNow.current = null;
+      globalThis.moyaVolnaLearning?.endSession?.();
       if (!mounted.current) return;
       setMix((current) => ({ ...current, live: false }));
       if (reason === "empty") setNotice("Подходящие треки закончились. Обнови волну или измени настройки.");
     };
     liveSource.current = source;
+    globalThis.moyaVolnaLearning?.startSession?.();
     await engine.start({
       first,
       next: () => source.next(),
-      finish: () => globalThis.moyaVolnaLearning?.finishCurrent(),
+      finish: (_track, reason) => globalThis.moyaVolnaLearning?.finishCurrent(reason),
       onStop,
       play: async (track) => {
         source.remember(track);
         const started = await play(track);
         if (started && liveSource.current === source) {
           liveNow.current = track;
-          if (mounted.current) setMix(source.preview(track));
+          if (mounted.current) setMix(source.preview());
         }
         return started;
       }
     });
   }
 
-  async function play(track, rest = []) {
+  async function play(track) {
     setPlaying(true);
     setNotice("");
     const learning = globalThis.moyaVolnaLearning;
-    let started = false;
     try {
-      learning?.prepare(track, rest);
-      const contextStarted = await playWaveContext(track, rest);
+      learning?.prepare(track, []);
+      const contextStarted = await playWaveContext(track);
       if (!contextStarted) {
         await Spicetify.Player.playUri(track.uri, {}, { alwaysPlaySomething: false, skipTo: { uri: track.uri } });
         if (!await waitForWaveTrack(track.uri)) throw new Error("Spotify did not start the selected track");
       }
-      started = true;
       learning?.confirm(track.uri);
-      if (!contextStarted && rest.length) {
-        await Spicetify.Platform.PlayerAPI.addToQueue(rest.map(({ uri }) => ({ uri })));
-      }
       return true;
     } catch {
-      learning?.cancel((started ? rest : [track, ...rest]).map(({ uri }) => uri));
-      setNotice(started ? "Первый трек запущен. Spotify не удалось добавить остальные треки в очередь." : "Spotify не запустил выбранный трек. Попробуй выбрать его ещё раз.");
+      learning?.cancel([track.uri]);
+      setNotice("Spotify не запустил выбранный трек. Попробуй обновить волну.");
       return false;
     } finally {
       setPlaying(false);
@@ -796,7 +888,7 @@ function WavePage() {
       h("div", { className: "wave-intro" },
         h("h1", null, "Моя волна"),
         h("div", { className: "wave-actions" },
-          h("button", { className: "wave-start", disabled: !mix.tracks.length || loading || playing,
+          h("button", { className: "wave-start", disabled: (!mix.live && !mix.tracks.length) || loading || playing,
             onClick: () => mix.live ? globalThis.moyaVolnaLive?.stop() : startLiveWave(mix, mode, settings) },
           mix.live ? "Выключить волну" : "Слушать волну"),
           h("button", { disabled: loading || playing, onClick: () => refresh(mode) }, "Обновить"),
@@ -821,18 +913,7 @@ function WavePage() {
       settingSelect("Для чего", "activity", waveActivities),
       settingSelect("Язык песни", "language", waveLanguages)),
     h("div", { className: "wave-status", role: "status" },
-      loading ? "Подбираю музыку…" : notice || (mix.live ? "Следующий трек выбирается на ходу." : mix.summary)),
-    mix.tracks.length ? h("section", { "aria-label": "Подборка" },
-      h("ol", { className: "wave-list" }, mix.tracks.map((track) => {
-        const covers = waveArtworkUrls(track, true);
-        return h("li", { key: track.uri },
-          h("button", { className: "wave-row", disabled: playing || loading, onClick: () => { globalThis.moyaVolnaLive?.stop(); return play(track); } },
-            h(WaveCover, { key: covers.join("|"), urls: covers }),
-            h("span", { className: "wave-track" }, h("strong", null, track.name),
-              h("span", null, track.artists?.map((artist) => artist.name).join(", "))),
-            h("span", { className: "wave-reason" }, track.reason),
-            h("span", { className: "wave-play", "aria-hidden": true }, "▶")));
-      }))) : null);
+      loading ? "Подбираю музыку…" : notice || (mix.live ? "Волна играет." : mix.summary)));
 }
 
 const waveStyles = `
@@ -867,15 +948,7 @@ const waveStyles = `
 @media(forced-colors:active){.moya-volna .wave-select::after{display:none}.moya-volna .wave-setting select{appearance:auto;padding-inline-end:10px}}
 .moya-volna .wave-setting select:focus-visible{outline:2px solid #f4c5d5;outline-offset:3px}
 .moya-volna .wave-status{min-height:26px;margin-top:18px;color:#e3d6fa}
-.moya-volna .wave-list{margin:0;padding:0;list-style:none}
-.moya-volna .wave-row{width:100%;display:grid;grid-template-columns:48px minmax(0,1.4fr) minmax(0,1fr) auto;align-items:center;gap:14px;text-align:left;background:transparent;border:0;border-bottom:1px solid #3c3250;padding:9px 5px}
-.moya-volna .wave-row:hover:not(:disabled){background:#302644}
-.moya-volna .wave-row img,.moya-volna .wave-cover{width:48px;height:48px;object-fit:contain;background:#342843;border-radius:4px}
-.moya-volna .wave-track>*{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.moya-volna .wave-track span,.moya-volna .wave-reason{font-size:.875em;color:#d0bfe7}
-.moya-volna .wave-play{color:#f4c5d5;margin-right:8px}
-@media(prefers-reduced-motion:reduce){.moya-volna,.moya-volna .wave-header,.moya-volna .wave-actions button{transition:none}.moya-volna .wave-word[data-state]{opacity:1;animation:none;text-shadow:none}.moya-volna .wave-now-cover{animation:none}}
-@container(max-width:560px){.moya-volna .wave-header{block-size:330px;grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);gap:16px}.moya-volna .wave-now{block-size:100%;box-sizing:border-box;border-inline-start:0;border-top:1px solid #ffffff36;padding:13px 0 0}.moya-volna .wave-reason{display:none}.moya-volna .wave-row{grid-template-columns:48px minmax(0,1fr) auto}}
+@container(max-width:560px){.moya-volna .wave-header{block-size:330px;grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);gap:16px}.moya-volna .wave-now{block-size:100%;box-sizing:border-box;border-inline-start:0;border-top:1px solid #ffffff36;padding:13px 0 0}}
 `;
 
 function render() {
